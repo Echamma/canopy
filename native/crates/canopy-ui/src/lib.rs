@@ -5,6 +5,8 @@
 
 mod app;
 mod crash;
+mod jobs;
+mod notify;
 mod paint;
 mod popup;
 mod standalone;
@@ -14,8 +16,10 @@ mod widgets;
 pub use app::*;
 pub use canopy_core;
 pub use crash::{drawing, log_crashes};
+pub use jobs::*;
+pub use notify::Notifier;
 pub use eframe::{self, egui};
 pub use paint::*;
-pub use standalone::run_standalone;
+pub use standalone::{run_standalone, show_window};
 pub use theme::*;
 pub use widgets::*;

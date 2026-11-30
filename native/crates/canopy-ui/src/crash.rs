@@ -17,8 +17,8 @@ thread_local! {
     static DRAWING: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
 
-/// Draws `app` (its name), so a crash meanwhile says whose it was: where it happened is often in code every app shares,
-/// or in Rust's own.
+/// Draws `app` (its name) or ticks it, so a crash meanwhile says whose it was: where it happened is often in code every
+/// app shares, or in Rust's own.
 pub fn drawing<R>(app: &'static str, draw: impl FnOnce() -> R) -> R {
     let before = DRAWING.replace(Some(app));
     let drawn = draw();
@@ -55,7 +55,7 @@ fn report(program: &str, info: &PanicHookInfo) -> String {
     let thread = std::thread::current();
     let name = thread.name().unwrap_or("in the background");
     let outcome = if name == "main" { "It closed" } else { "It kept running" };
-    let app = DRAWING.get().map_or(String::new(), |app| format!("Drawing: {app}\n"));
+    let app = DRAWING.get().map_or(String::new(), |app| format!("App: {app}\n"));
     // Every build has the same version number, so the exe's date says which one this was.
     let exe = std::env::current_exe().unwrap_or_default();
     let built = std::fs::metadata(&exe).and_then(|meta| meta.modified()).map_or("unknown".into(), local_time);
@@ -168,7 +168,7 @@ mod tests {
         for wanted in [
             "Canopy crashed on 20",
             ". It closed.",
-            "Drawing: StreamCuts\n",
+            "App: StreamCuts\n",
             "Thread: main\n",
             "Built: 20",
             "min = 0.1, max = 0.0",
@@ -178,7 +178,7 @@ mod tests {
         }
         assert_eq!(logs.iter().filter(|log| log.contains("min > max")).count(), 1, "the same crash is logged once");
         let background = logs.iter().find(|log| log.contains("something in the background")).expect("logged too");
-        assert!(background.contains("It kept running.") && !background.contains("Drawing:"), "{background}");
+        assert!(background.contains("It kept running.") && !background.contains("App:"), "{background}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

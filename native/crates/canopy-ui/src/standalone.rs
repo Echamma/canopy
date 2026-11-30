@@ -1,33 +1,90 @@
 //! Runs one app in its own window: what each app's own exe does when it isn't inside Canopy.
 
 use crate::app::{AppDescriptor, CanopyApp, Host, SharedFile};
+use crate::jobs::{Ended, JobsChoice, Leaving, Problems, ShownJob, jobs_button};
+use crate::notify::Notifier;
 use crate::paint::paint_ground;
 use crate::theme::{Mood, color, font, install};
-use egui::{Align2, Rect, UiBuilder, pos2, vec2};
+use egui::{Align2, Order, Rect, UiBuilder, UserAttentionType, ViewportCommand, pos2, vec2};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-struct Toasts(Vec<(String, Instant)>);
+struct Alone {
+    name: &'static str,
+    toasts: Vec<(String, Instant)>,
+    problems: Problems,
+    /// For a notification when nobody's looking.
+    ended: Vec<Ended>,
+}
 
-impl Host for Toasts {
+impl Host for Alone {
     fn toast(&mut self, text: String) {
-        self.0.push((text, Instant::now()));
+        self.toasts.push((text, Instant::now()));
     }
     fn exported(&mut self, path: PathBuf) {
         let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.ended.push(Ended { title: "Export finished".into(), text: name.clone(), failed: false });
         self.toast(format!("Saved {name} to {folder}"));
+    }
+    fn done(&mut self, text: String) {
+        self.ended.push(Ended { title: self.name.into(), text: text.clone(), failed: false });
+        self.toast(text);
+    }
+    fn error(&mut self, text: String) {
+        self.ended.push(Ended { title: format!("{}: something went wrong", self.name), text: text.clone(), failed: true });
+        self.problems.push(self.name, text);
     }
 }
 
 struct Standalone {
     app: Box<dyn CanopyApp>,
-    toasts: Toasts,
+    toasts: Alone,
+    leaving: Leaving,
+    descriptor: &'static AppDescriptor,
     title: String,
     name: &'static str,
 }
 
+impl Standalone {
+    fn jobs(&self) -> Vec<ShownJob> {
+        let app = self.descriptor;
+        self.app.jobs().into_iter().map(|job| ShownJob { app: app.name, accent: app.accent, space: None, job }).collect()
+    }
+
+    /// Says what has ended to someone who isn't looking.
+    fn announce(&mut self, ctx: &egui::Context) {
+        let ended = std::mem::take(&mut self.toasts.ended);
+        // What went wrong has to be seen, so the window doesn't close by itself on it.
+        if ended.iter().any(|e| e.failed) {
+            self.leaving.stay();
+        }
+        if ended.is_empty() || ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+            return;
+        }
+        ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
+        let notifier = Notifier { program: self.name, icon_png: self.descriptor.icon_png };
+        for Ended { title, text, .. } in ended {
+            let ctx = ctx.clone();
+            notifier.show(&title, &text, move || show_window(&ctx));
+        }
+    }
+}
+
+/// Brings the window back (from a click on a notification).
+pub fn show_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(ViewportCommand::Focus);
+    ctx.request_repaint();
+}
+
 impl eframe::App for Standalone {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.app.tick(ctx, &mut self.toasts);
+        self.announce(ctx);
+        self.leaving.logic(ctx, self.app.jobs().iter().any(|job| !job.outlives));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let rect = ui.max_rect();
         paint_ground(ui.painter(), rect, Mood::Ember);
@@ -55,8 +112,25 @@ impl eframe::App for Standalone {
             self.title = title;
         }
 
-        self.toasts.0.retain(|(_, at)| at.elapsed() < Duration::from_secs(5));
-        if let Some((text, _)) = self.toasts.0.last() {
+        let jobs = self.jobs();
+        let mut choice = None;
+        egui::Area::new(egui::Id::NULL.with("standalone-jobs")).order(Order::Foreground).pivot(Align2::RIGHT_BOTTOM).fixed_pos(rect.max - vec2(14.0, 14.0)).show(ui.ctx(), |ui| {
+            choice = jobs_button(ui, &jobs, self.leaving.when_done());
+        });
+        match choice {
+            Some(JobsChoice::Stop(index)) => self.app.stop_job(&jobs[index].job.id),
+            Some(JobsChoice::StayOpen) => self.leaving.stay(),
+            None => {}
+        }
+        self.toasts.problems.show(ui.ctx(), pos2(rect.right() - 14.0, rect.top() + 14.0));
+        if self.leaving.show(ui.ctx(), self.name, &jobs) {
+            for shown in &jobs {
+                self.app.stop_job(&shown.job.id);
+            }
+        }
+
+        self.toasts.toasts.retain(|(_, at)| at.elapsed() < Duration::from_secs(5));
+        if let Some((text, _)) = self.toasts.toasts.last() {
             let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("standalone-toast")));
             let galley = painter.layout_no_wrap(text.clone(), font::ui(13.0), color::SELECT_INK);
             let size = galley.size() + vec2(24.0, 12.0);
@@ -72,6 +146,7 @@ impl eframe::App for Standalone {
         if let Err(error) = self.app.save() {
             eprintln!("{} couldn't save on close: {error}", self.name);
         }
+        Notifier::flush();
     }
 }
 
@@ -89,12 +164,12 @@ pub fn run_standalone(descriptor: &'static AppDescriptor) -> eframe::Result {
         Box::new(move |creation| {
             install(&creation.egui_ctx);
             let mut app = (descriptor.create)(descriptor.standalone_place(), &creation.egui_ctx);
-            let mut toasts = Toasts(Vec::new());
+            let mut toasts = Alone { name: descriptor.name, toasts: Vec::new(), problems: Problems::default(), ended: Vec::new() };
             let opened: Vec<SharedFile> = std::env::args().skip(1).filter(|arg| !arg.starts_with('-')).map(SharedFile::new).filter(|file| file.path.is_file()).collect();
             if !opened.is_empty() {
                 app.receive(opened, &mut toasts);
             }
-            Ok(Box::new(Standalone { app, toasts, title: String::new(), name: descriptor.name }))
+            Ok(Box::new(Standalone { app, toasts, leaving: Leaving::default(), descriptor, title: String::new(), name: descriptor.name }))
         }),
     )
 }

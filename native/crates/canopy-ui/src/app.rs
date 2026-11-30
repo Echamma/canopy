@@ -1,6 +1,7 @@
 //! The interface between Canopy and its apps. Apps are libraries: Canopy shows each one in a pane of its window,
 //! and each app's own exe shows it alone (see [`crate::run_standalone`]). Both go through the same trait.
 
+use crate::jobs::Job;
 use crate::theme::Accent;
 use canopy_core::files::{Kind, kind_of};
 use canopy_core::spaces::SpacePaths;
@@ -103,8 +104,18 @@ pub struct Place {
 pub trait Host {
     /// A short message for the person ("Exported clip.mp4").
     fn toast(&mut self, text: String);
-    /// A file the app just finished writing to its exports folder. Canopy offers to send it on to the other apps.
+    /// A file the app just finished writing to its exports folder. Canopy offers to send it on to the other apps, and
+    /// when its window isn't in front, shows a Windows notification.
     fn exported(&mut self, path: PathBuf);
+    /// Long work is done ("Added 12 captions"): a toast, and a Windows notification when the window isn't in front.
+    fn done(&mut self, text: String) {
+        self.toast(text);
+    }
+    /// Something went wrong. Unlike a toast, which is gone in seconds, it stays up until it's dismissed, and it's a
+    /// Windows notification too when the window isn't in front.
+    fn error(&mut self, text: String) {
+        self.toast(text);
+    }
     /// Whether the app's pane has the keyboard: with two panes side by side, only the focused one takes shortcuts.
     fn focused(&self) -> bool {
         true
@@ -127,6 +138,17 @@ pub trait CanopyApp {
     }
     /// Opens one of the projects [`AppDescriptor::documents`] listed.
     fn open_document(&mut self, id: &str, host: &mut dyn Host);
+    /// Keeps background work moving: takes in what has finished, starts what's next, saves what's due. It's called for
+    /// every open app, shown or not, whenever Canopy wakes up, even while its window is minimized (so nothing may be
+    /// drawn here). Work that ends on another thread wakes it with `ctx.request_repaint()`.
+    fn tick(&mut self, _ctx: &egui::Context, _host: &mut dyn Host) {}
+    /// The long work going on. Canopy lists it whatever app is in front, keeps an app open while it has any, and asks
+    /// before closing on it. It's asked for often, so it has to be quick.
+    fn jobs(&self) -> Vec<Job> {
+        Vec::new()
+    }
+    /// Stops one of [`Self::jobs`], which then goes off the list once it has cleaned up after itself.
+    fn stop_job(&mut self, _id: &str) {}
     /// Saves open work. Canopy calls it before switching spaces or closing.
     fn save(&mut self) -> Result<(), String>;
     /// What the window or tab should say about the open work (a project name), if anything.

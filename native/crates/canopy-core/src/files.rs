@@ -1,8 +1,10 @@
 //! A space's Files folder: everything the apps share. Imports come from here, exports land here.
 
 use crate::{Error, Result};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -211,6 +213,74 @@ pub fn copy_into(dir: &Path, source: &Path) -> Result<String> {
     Ok(name)
 }
 
+/// Follows copies from another thread, and can stop them.
+#[derive(Debug, Default)]
+pub struct CopyWatch {
+    copied: AtomicU64,
+    stop: AtomicBool,
+}
+
+impl CopyWatch {
+    /// Bytes copied so far, over every file copied with this watch.
+    pub fn copied(&self) -> u64 {
+        self.copied.load(Ordering::Relaxed)
+    }
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+}
+
+/// Copies `source` to `target` (a new file) a few megabytes at a time, so a big one can be followed and stopped. It
+/// keeps when it was last changed, as `fs::copy` does here (files are listed newest first). A copy that fails or is
+/// stopped leaves nothing behind.
+pub fn copy_watched(source: &Path, target: &Path, watch: &CopyWatch) -> Result<()> {
+    let mut from = File::open(source)?;
+    let mut to = File::options().write(true).create_new(true).open(target)?;
+    let mut copy = || -> io::Result<bool> {
+        let mut piece = vec![0; 4 * 1024 * 1024];
+        loop {
+            if watch.stopped() {
+                return Ok(false);
+            }
+            let length = from.read(&mut piece)?;
+            if length == 0 {
+                break;
+            }
+            to.write_all(&piece[..length])?;
+            watch.copied.fetch_add(length as u64, Ordering::Relaxed);
+        }
+        if let Ok(changed) = from.metadata().and_then(|meta| meta.modified()) {
+            let _ = to.set_modified(changed);
+        }
+        Ok(true)
+    };
+    let whole = copy();
+    drop(to);
+    if !matches!(whole, Ok(true)) {
+        let _ = fs::remove_file(target);
+    }
+    if whole? { Ok(()) } else { Err(Error("Stopped.".into())) }
+}
+
+/// [`copy_into`], followed (and stopped) with `watch`. It's named once it's all there, since another file can take the
+/// name during a long copy.
+pub fn copy_into_watched(dir: &Path, source: &Path, watch: &CopyWatch) -> Result<String> {
+    if !source.is_file() {
+        return Err(Error("Only files can be added.".into()));
+    }
+    fs::create_dir_all(dir)?;
+    let temp = temporary(dir);
+    copy_watched(source, &temp, watch)?;
+    let name = unique_name(dir, &source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let named = fs::rename(&temp, dir.join(&name));
+    let _ = fs::remove_file(&temp);
+    named?;
+    Ok(name)
+}
+
 /// Writes bytes an app produced (an export) into the folder; returns the name it was given.
 pub fn write_into(dir: &Path, name: &str, data: &[u8]) -> Result<String> {
     fs::create_dir_all(dir)?;
@@ -278,6 +348,46 @@ mod tests {
         assert_eq!(names, ["a.png", "b.mp4"]);
         assert!(list_files(&dir.join("missing")).is_empty());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_watched_copy_can_be_followed_and_keeps_when_it_was_changed() {
+        let dir = folder("watched");
+        let source_dir = folder("watched-source");
+        let source = source_dir.join("stream.mp4");
+        // More than one piece, so progress and the end both count.
+        let data: Vec<u8> = (0..9_000_000u32).map(|n| (n % 251) as u8).collect();
+        fs::write(&source, &data).unwrap();
+        let changed = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        File::options().write(true).open(&source).unwrap().set_modified(changed).unwrap();
+        fs::write(dir.join("stream.mp4"), "already here").unwrap();
+        let watch = CopyWatch::default();
+        assert_eq!(copy_into_watched(&dir, &source, &watch).unwrap(), "stream (2).mp4");
+        assert_eq!(watch.copied(), data.len() as u64);
+        assert_eq!(fs::read(dir.join("stream (2).mp4")).unwrap(), data);
+        assert_eq!(fs::metadata(dir.join("stream (2).mp4")).unwrap().modified().unwrap(), changed);
+        assert_eq!(fs::read(dir.join("stream.mp4")).unwrap(), b"already here");
+        assert!(copy_into_watched(&dir, &source_dir, &watch).is_err(), "only files");
+        // It never writes over a file that's there, not even to take it away again.
+        assert!(copy_watched(&source, &dir.join("stream.mp4"), &watch).is_err());
+        assert_eq!(fs::read(dir.join("stream.mp4")).unwrap(), b"already here");
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(source_dir).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_copy_leaves_nothing_behind() {
+        let dir = folder("stopped");
+        let source_dir = folder("stopped-source");
+        let source = source_dir.join("big.mp4");
+        fs::write(&source, vec![7; 1_000_000]).unwrap();
+        let watch = CopyWatch::default();
+        watch.stop();
+        assert_eq!(copy_into_watched(&dir, &source, &watch), Err(Error("Stopped.".into())));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "not even a partial file");
+        assert!(source.is_file());
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(source_dir).unwrap();
     }
 
     #[test]
