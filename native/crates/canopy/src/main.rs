@@ -25,7 +25,7 @@ fn main() -> eframe::Result {
         },
         Box::new(|creation| {
             canopy_ui::install(&creation.egui_ctx);
-            let mut shell = shell::Shell::new();
+            let mut shell = shell::Shell::new(&creation.egui_ctx);
             shell.open_from_args();
             Ok(Box::new(shell))
         }),

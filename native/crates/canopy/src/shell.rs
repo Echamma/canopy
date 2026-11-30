@@ -1,15 +1,17 @@
 //! The shell: "Where to?" (your spaces) and a space (app tabs, the sidebar of projects and files, one or two panes).
 //! Every app draws natively inside its pane.
 
-use canopy_core::files::{FileEntry, copy_into, list_files};
+use canopy::copying::Copies;
+use canopy_core::files::{FileEntry, list_files};
 use canopy_core::spaces::{Space, SpacePaths, Spaces};
 use canopy_ui::{
-    Accent, AppDescriptor, CanopyApp, Document, DraggedFiles, Host, Icon, Mood, Row, RowMark, SharedFile, SpaceInfo, color, font, format_size, icon_button,
-    leaf, leaf_with_initial, paint_ground, pill, primary_button, quiet_button, section_label,
+    Accent, AppDescriptor, CanopyApp, Document, DraggedFiles, Ended, Host, Icon, JobsChoice, Leaving, Mood, Notifier, Problems, Row, RowMark, SharedFile,
+    ShownJob, SpaceInfo, color, font, format_size, icon_button, jobs_button, leaf, leaf_with_initial, paint_ground, pill, primary_button, quiet_button,
+    section_label, show_window,
 };
 use crate::layout::{self, Layout, Prefs};
 use crate::quick::{self, Entry, Mark, Outcome};
-use egui::{Align2, CursorIcon, DragAndDrop, Key, Modifiers, Rect, Sense, Ui, UiBuilder, pos2, vec2};
+use egui::{Align2, CursorIcon, DragAndDrop, Key, Modifiers, Rect, Sense, Ui, UiBuilder, UserAttentionType, ViewportCommand, pos2, vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -67,37 +69,102 @@ struct Toast {
     at: Instant,
 }
 
-/// What an app inside a pane can ask of the shell.
+/// What the apps have said and asked for.
+#[derive(Default)]
+struct Outbox {
+    toasts: Vec<Toast>,
+    /// What went wrong, on screen until it's dismissed.
+    problems: Problems,
+    /// What has just ended, for a Windows notification when nobody's looking.
+    ended: Vec<Ended>,
+    /// Projects an app asked to open in another app (the app's slot, the document), opened once the panes are drawn.
+    opens: Vec<(usize, String)>,
+}
+
+impl Outbox {
+    fn toast(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast { text: text.into(), file: None, targets: Vec::new(), at: Instant::now() });
+    }
+
+    fn problem(&mut self, from: &str, text: impl Into<String>) {
+        let text = text.into();
+        self.ended.push(Ended { title: format!("{from}: something went wrong"), text: text.clone(), failed: true });
+        self.problems.push(from, text);
+    }
+
+    /// Saves an app, and says so when it can't.
+    fn save(&mut self, app: &mut dyn CanopyApp, name: &str) {
+        if let Err(error) = app.save() {
+            self.problem(name, format!("Couldn't save: {error}"));
+        }
+    }
+}
+
+/// What an app can ask of the shell.
 struct PaneHost<'a> {
-    toasts: &'a mut Vec<Toast>,
+    out: &'a mut Outbox,
     slots: &'a [Slot],
     from: usize,
     focused: bool,
-    /// Projects an app asked to open in another app (the app's slot, the document), opened once the panes are drawn.
-    opens: &'a mut Vec<(usize, String)>,
+    /// The app's space, when it's one that was left while the app had work going on.
+    away: Option<&'a str>,
+}
+
+impl PaneHost<'_> {
+    /// Says which space it's about when it isn't the one on screen.
+    fn placed(&self, text: String) -> String {
+        self.away.map_or(text.clone(), |space| format!("{text} ({space})"))
+    }
 }
 
 impl Host for PaneHost<'_> {
     fn toast(&mut self, text: String) {
-        self.toasts.push(Toast { text, file: None, targets: Vec::new(), at: Instant::now() });
+        let text = self.placed(text);
+        self.out.toast(text);
     }
     fn exported(&mut self, path: PathBuf) {
         let file = SharedFile::new(&path);
-        let targets = self.slots.iter().enumerate().filter(|(i, s)| *i != self.from && matches!(s.kind, Kind::Native(_)) && s.accepts(&file)).map(|(i, _)| i).collect();
-        self.toasts.push(Toast { text: format!("Saved {} to Files", file.name), file: Some(path), targets, at: Instant::now() });
+        // Another space's file isn't in this one's Files, so it isn't offered to this one's apps.
+        let targets = if self.away.is_some() {
+            Vec::new()
+        } else {
+            self.slots.iter().enumerate().filter(|(i, s)| *i != self.from && matches!(s.kind, Kind::Native(_)) && s.accepts(&file)).map(|(i, _)| i).collect()
+        };
+        let text = self.placed(format!("Saved {} to Files", file.name));
+        self.out.ended.push(Ended { title: "Export finished".into(), text: text.clone(), failed: false });
+        self.out.toasts.push(Toast { text, file: self.away.is_none().then_some(path), targets, at: Instant::now() });
+    }
+    fn done(&mut self, text: String) {
+        let text = self.placed(text);
+        self.out.ended.push(Ended { title: self.slots[self.from].name.into(), text: text.clone(), failed: false });
+        self.out.toast(text);
+    }
+    fn error(&mut self, text: String) {
+        let text = self.placed(text);
+        self.out.problem(self.slots[self.from].name, text);
     }
     fn focused(&self) -> bool {
         self.focused
     }
     fn open_in(&mut self, app: &str, document: &str) -> bool {
-        match self.slots.iter().position(|s| matches!(s.kind, Kind::Native(d) if d.id == app)) {
+        let target = self.slots.iter().position(|s| matches!(s.kind, Kind::Native(d) if d.id == app));
+        match target.filter(|_| self.away.is_none()) {
             Some(index) => {
-                self.opens.push((index, document.to_owned()));
+                self.out.opens.push((index, document.to_owned()));
                 true
             }
             None => false,
         }
     }
+}
+
+/// Whose a job is: an app in the space on screen, one in a space that was left (its place in `away`), or Canopy's own
+/// copying.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Owner {
+    Here(usize),
+    Away(usize, usize),
+    Copies,
 }
 
 struct Open {
@@ -139,6 +206,11 @@ impl Open {
             split: self.split,
             ratio: self.ratio,
         }
+    }
+
+    /// Whether any of its apps has work going on.
+    fn working(&self) -> bool {
+        self.apps.values().any(|app| !app.jobs().is_empty())
     }
 
     /// Writes the layout to the space's folder when it has changed.
@@ -191,8 +263,13 @@ pub struct Shell {
     spaces: Spaces,
     slots: Vec<Slot>,
     open: Option<Open>,
-    toasts: Vec<Toast>,
-    opens: Vec<(usize, String)>,
+    /// Spaces that were left while apps in them had work going on. Those apps carry on out of sight, and close when
+    /// it's done.
+    away: Vec<Open>,
+    out: Outbox,
+    copies: Copies,
+    leaving: Leaving,
+    ctx: egui::Context,
     space_form: Option<SpaceForm>,
     rename_file: Option<RenameFile>,
     quick: Option<quick::State>,
@@ -205,12 +282,13 @@ pub struct Shell {
 }
 
 impl Shell {
-    pub fn new() -> Self {
+    pub fn new(ctx: &egui::Context) -> Self {
         let profile = std::env::var_os("CANOPY_PROFILE").map(PathBuf::from).or_else(|| dirs::data_dir().map(|d| d.join("Canopy"))).unwrap_or_else(std::env::temp_dir);
         let root = std::env::var_os("CANOPY_SPACES_DIR").map(PathBuf::from).or_else(|| dirs::document_dir().map(|d| d.join("Canopy"))).unwrap_or_else(std::env::temp_dir);
         let prefs_file = profile.join("shell.json");
         Self {
-            spaces: Spaces::new(profile.join("spaces.json"), root), slots: catalog(), open: None, toasts: Vec::new(), opens: Vec::new(), space_form: None, rename_file: None, quick: None,
+            spaces: Spaces::new(profile.join("spaces.json"), root), slots: catalog(), open: None, away: Vec::new(), out: Outbox::default(),
+            copies: Copies::default(), leaving: Leaving::default(), ctx: ctx.clone(), space_form: None, rename_file: None, quick: None,
             prefs: layout::load(&prefs_file), prefs_file, window_title: "Canopy".into(), home_note: String::new(), settings: None,
         }
         .with_keys_moved()
@@ -257,7 +335,122 @@ impl Shell {
 
     /// A dialog is up: the apps leave the keyboard alone.
     fn busy(&self) -> bool {
-        self.quick.is_some() || self.space_form.is_some() || self.rename_file.is_some() || self.settings.is_some()
+        self.quick.is_some() || self.space_form.is_some() || self.rename_file.is_some() || self.settings.is_some() || self.leaving.asking()
+    }
+
+    /// Keeps every open app's work moving, shown or not, here and in spaces that were left while it was going on. Runs
+    /// while the window is minimized too, so nothing is drawn.
+    fn tick(&mut self) {
+        let (ctx, slots, out) = (&self.ctx, &self.slots, &mut self.out);
+        let mut tick = |space: &mut Open, away: bool| {
+            let name = away.then(|| space.space.name.clone());
+            for (&index, app) in &mut space.apps {
+                let mut host = PaneHost { out: &mut *out, slots, from: index, focused: false, away: name.as_deref() };
+                canopy_ui::drawing(slots[index].name, || app.tick(ctx, &mut host));
+            }
+        };
+        if let Some(open) = &mut self.open {
+            tick(open, false);
+        }
+        for space in &mut self.away {
+            tick(space, true);
+        }
+        // A space that was left closes once there's nothing going on in it.
+        self.away.retain_mut(|space| {
+            let working = space.working();
+            if !working {
+                for (&index, app) in &mut space.apps {
+                    self.out.save(app.as_mut(), self.slots[index].name);
+                }
+            }
+            working
+        });
+        for copied in self.copies.finished() {
+            if let Some(text) = copied.said {
+                self.out.ended.push(Ended { title: "Canopy".into(), text: text.clone(), failed: false });
+                self.out.toast(text);
+            }
+            if let Some(problem) = copied.problem {
+                self.out.problem("Canopy", problem);
+            }
+            if let Some(open) = self.open.as_mut().filter(|open| SpacePaths::new(&open.space.dir).files() == copied.dir) {
+                open.listed_at = Instant::now() - Duration::from_secs(60);
+            }
+        }
+    }
+
+    /// All the work going on, with whose it is, always in the same order.
+    fn jobs(&self) -> (Vec<Owner>, Vec<ShownJob>) {
+        let mut jobs = (Vec::new(), Vec::new());
+        let mut add = |owner, app: &'static str, accent, space: Option<&str>, job| {
+            jobs.0.push(owner);
+            jobs.1.push(ShownJob { app, accent, space: space.map(str::to_owned), job });
+        };
+        for (index, slot) in self.slots.iter().enumerate() {
+            for job in self.open.as_ref().and_then(|open| open.apps.get(&index)).map(|app| app.jobs()).unwrap_or_default() {
+                add(Owner::Here(index), slot.name, slot.accent, None, job);
+            }
+        }
+        for job in self.copies.jobs() {
+            add(Owner::Copies, "Canopy", Accent::Leaf, None, job);
+        }
+        for (at, space) in self.away.iter().enumerate() {
+            for (index, slot) in self.slots.iter().enumerate() {
+                for job in space.apps.get(&index).map(|app| app.jobs()).unwrap_or_default() {
+                    add(Owner::Away(at, index), slot.name, slot.accent, Some(&space.space.name), job);
+                }
+            }
+        }
+        jobs
+    }
+
+    fn stop_job(&mut self, owner: Owner, id: &str) {
+        let app = match owner {
+            Owner::Here(index) => self.open.as_mut().and_then(|open| open.apps.get_mut(&index)),
+            Owner::Away(at, index) => self.away.get_mut(at).and_then(|space| space.apps.get_mut(&index)),
+            Owner::Copies => return self.copies.stop(id),
+        };
+        if let Some(app) = app {
+            app.stop_job(id);
+        }
+    }
+
+    /// Stops everything that closing would end anyway.
+    fn stop_all(&mut self) {
+        let (owners, jobs) = self.jobs();
+        for (owner, shown) in owners.into_iter().zip(jobs) {
+            if !shown.job.outlives {
+                self.stop_job(owner, &shown.job.id);
+            }
+        }
+    }
+
+    /// The button with the work going on, when there is any.
+    fn jobs_button(&mut self, ui: &mut Ui) {
+        let (owners, jobs) = self.jobs();
+        match jobs_button(ui, &jobs, self.leaving.when_done()) {
+            Some(JobsChoice::Stop(at)) => self.stop_job(owners[at], &jobs[at].job.id),
+            Some(JobsChoice::StayOpen) => self.leaving.stay(),
+            None => {}
+        }
+    }
+
+    /// Says what has ended to someone who isn't looking.
+    fn announce(&mut self) {
+        let ended = std::mem::take(&mut self.out.ended);
+        // What went wrong has to be seen, so the window doesn't close by itself on it.
+        if ended.iter().any(|e| e.failed) {
+            self.leaving.stay();
+        }
+        if ended.is_empty() || self.ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+            return;
+        }
+        self.ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
+        let notifier = Notifier { program: "Canopy", icon_png: include_bytes!("../../../../assets/canopy.png") };
+        for Ended { title, text, .. } in ended {
+            let ctx = self.ctx.clone();
+            notifier.show(&title, &text, move || show_window(&ctx));
+        }
     }
 
     fn set_sidebar_hidden(&mut self, hidden: bool) {
@@ -276,17 +469,19 @@ impl Shell {
     }
 
     fn toast(&mut self, text: impl Into<String>) {
-        self.toasts.push(Toast { text: text.into(), file: None, targets: Vec::new(), at: Instant::now() });
+        self.out.toast(text);
     }
 
+    /// Leaves the space. Apps with work going on carry on out of sight.
     fn close_space(&mut self) {
-        if let Some(mut open) = self.open.take() {
-            open.remember(&self.slots);
-            for (index, app) in open.apps.iter_mut() {
-                if let Err(error) = app.save() {
-                    self.toasts.push(Toast { text: format!("{} couldn't save: {error}", self.slots[*index].name), file: None, targets: Vec::new(), at: Instant::now() });
-                }
-            }
+        let Some(mut open) = self.open.take() else { return };
+        open.remember(&self.slots);
+        open.apps.retain(|&index, app| {
+            self.out.save(app.as_mut(), self.slots[index].name);
+            !app.jobs().is_empty()
+        });
+        if !open.apps.is_empty() {
+            self.away.push(open);
         }
     }
 
@@ -295,7 +490,12 @@ impl Shell {
         match self.spaces.touch(id) {
             Ok(space) => {
                 let layout = layout::load(&SpacePaths::new(&space.dir).app_data("canopy").join("layout.json"));
-                self.open = Some(Open::new(space, layout));
+                let mut open = Open::new(space, layout);
+                // Apps that carried on here are still open.
+                if let Some(at) = self.away.iter().position(|away| away.space.id == open.space.id) {
+                    open.apps = self.away.remove(at).apps;
+                }
+                self.open = Some(open);
                 self.home_note.clear();
             }
             Err(error) => self.home_note = error.0,
@@ -326,9 +526,13 @@ impl Shell {
 
     fn close_pane(&mut self, index: usize) {
         let Some(open) = &mut self.open else { return };
-        if let Some(mut app) = open.apps.remove(&index) {
-            if let Err(error) = app.save() {
-                self.toasts.push(Toast { text: format!("{} couldn't save: {error}", self.slots[index].name), file: None, targets: Vec::new(), at: Instant::now() });
+        if let Some(app) = open.apps.get_mut(&index) {
+            self.out.save(app.as_mut(), self.slots[index].name);
+            // With work going on it's only put away: it carries on, and comes back as it was.
+            if app.jobs().is_empty() {
+                open.apps.remove(&index);
+            } else {
+                self.out.toast(format!("{} keeps working: see the top bar", self.slots[index].name));
             }
         }
         open.visible.retain(|v| *v != index);
@@ -356,13 +560,17 @@ impl Shell {
     }
 
     fn add_files(&mut self) {
-        let Some(open) = &mut self.open else { return };
-        let files_dir = SpacePaths::new(&open.space.dir).files();
         if let Some(paths) = rfd::FileDialog::new().set_title("Add files to this space").pick_files() {
-            let count = paths.iter().filter(|p| copy_into(&files_dir, p).is_ok()).count();
-            open.listed_at = Instant::now() - Duration::from_secs(60);
-            self.toast(format!("Added {count} file{} to Files", if count == 1 { "" } else { "s" }));
+            self.copy_to_files(paths);
         }
+    }
+
+    /// Copies files into the space's Files, without making the window wait.
+    fn copy_to_files(&mut self, paths: Vec<PathBuf>) {
+        let Some(open) = &self.open else { return };
+        self.copies.start(&self.ctx, paths, &SpacePaths::new(&open.space.dir).files(), |names| {
+            format!("Added {} file{} to Files", names.len(), if names.len() == 1 { "" } else { "s" })
+        });
     }
 
     fn open_folder(&mut self) {
@@ -405,10 +613,10 @@ impl Shell {
         let slot = &self.slots[index];
         let Some(open) = &mut self.open else { return };
         let Some(app) = open.apps.get_mut(&index) else {
-            self.toasts.push(Toast { text: format!("{} isn't in Canopy yet; open it from its own window", slot.name), file: None, targets: Vec::new(), at: Instant::now() });
+            self.out.toast(format!("{} isn't in Canopy yet; open it from its own window", slot.name));
             return;
         };
-        let mut host = PaneHost { toasts: &mut self.toasts, slots: &self.slots, from: index, focused: true, opens: &mut self.opens };
+        let mut host = PaneHost { out: &mut self.out, slots: &self.slots, from: index, focused: true, away: None };
         let receipt = match position {
             Some(position) => app.receive_at(files.clone(), position, &mut host),
             None => app.receive(files.clone(), &mut host),
@@ -428,7 +636,7 @@ impl Shell {
     fn refresh(&mut self) {
         let Some(open) = &mut self.open else { return };
         // A file an app just exported shows at once; otherwise the folder is read every second and a half.
-        let exported = self.toasts.iter().any(|t| t.file.is_some() && t.at > open.listed_at);
+        let exported = self.out.toasts.iter().any(|t| t.file.is_some() && t.at > open.listed_at);
         if !exported && open.listed_at.elapsed() < Duration::from_millis(1500) {
             return;
         }
@@ -456,6 +664,10 @@ impl Shell {
             if icon_button(ui, Icon::Settings, "Settings: keys and media folders", false).clicked() {
                 self.open_settings();
             }
+        });
+        let beside = Rect::from_min_max(pos2(rect.left() + 60.0, rect.top() + 7.0), pos2(corner.left() - 4.0, rect.top() + 41.0));
+        ui.scope_builder(UiBuilder::new().max_rect(beside), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.jobs_button(ui));
         });
         let spaces = self.spaces.list();
         // Tiles wrap into rows that fit the window, each row centered, the whole block around the middle.
@@ -763,7 +975,7 @@ impl Shell {
     fn open_document(&mut self, ctx: &egui::Context, index: usize, id: &str) {
         self.show_app(ctx, index);
         if let Some(app) = self.open.as_mut().and_then(|open| open.apps.get_mut(&index)) {
-            let mut host = PaneHost { toasts: &mut self.toasts, slots: &self.slots, from: index, focused: true, opens: &mut self.opens };
+            let mut host = PaneHost { out: &mut self.out, slots: &self.slots, from: index, focused: true, away: None };
             app.open_document(id, &mut host);
         }
     }
@@ -837,12 +1049,13 @@ impl Shell {
         }
         self.main(ui, main);
         // An app asked to open a project in another one (Video Chat hands a Short to StreamCuts).
-        for (index, document) in std::mem::take(&mut self.opens) {
+        for (index, document) in std::mem::take(&mut self.out.opens) {
             self.show_app(&ctx, index);
             if let Some(app) = self.open.as_mut().and_then(|open| open.apps.get_mut(&index)) {
-                let mut opens = Vec::new();
-                let mut host = PaneHost { toasts: &mut self.toasts, slots: &self.slots, from: index, focused: true, opens: &mut opens };
+                let mut host = PaneHost { out: &mut self.out, slots: &self.slots, from: index, focused: true, away: None };
                 app.open_document(&document, &mut host);
+                // Opening something doesn't go on to open something else.
+                self.out.opens.clear();
             }
         }
         // The layout is written once a drag is over, not on every frame of it.
@@ -858,12 +1071,7 @@ impl Shell {
             // A drop whose place isn't known joins Files, like one on the sidebar.
             let at = canopy_ui::os_drop_position(&ctx).filter(|at| hidden || !sidebar.contains(*at)).unwrap_or(pos2(f32::NEG_INFINITY, 0.0));
             if !at.x.is_finite() || self.open.as_ref().is_some_and(|o| o.visible.is_empty()) {
-                if let Some(open) = &mut self.open {
-                    let files = SpacePaths::new(&open.space.dir).files();
-                    let added = dropped.iter().filter(|p| copy_into(&files, p).is_ok()).count();
-                    open.listed_at = Instant::now() - Duration::from_secs(60);
-                    self.toast(format!("Added {added} file{} to Files", if added == 1 { "" } else { "s" }));
-                }
+                self.copy_to_files(dropped);
             } else if !main.contains(at) {
                 if let Some(index) = self.open.as_ref().and_then(|o| o.focused) {
                     self.send(&ctx, dropped.into_iter().map(SharedFile::new).collect(), index);
@@ -945,9 +1153,10 @@ impl Shell {
                     if icon_button(ui, Icon::Search, "Find anything (Ctrl+K)", false).clicked() {
                         self.quick = Some(quick::State::default());
                     }
-                    self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(if t.targets.is_empty() { 5 } else { 10 }));
+                    self.jobs_button(ui);
+                    self.out.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(if t.targets.is_empty() { 5 } else { 10 }));
                     let mut send = None;
-                    if let Some(toast) = self.toasts.last() {
+                    if let Some(toast) = self.out.toasts.last() {
                         // Only the room left of the clock and buttons, never over the app tabs: a Send to button per
                         // app when they all fit beside the message, else one "Send to…" menu; the message is cut
                         // short with "…" (whole on hover) when it still doesn't fit.
@@ -980,7 +1189,7 @@ impl Shell {
                         ctx.request_repaint_after(Duration::from_millis(500));
                     }
                     if let Some((file, target)) = send {
-                        self.toasts.clear();
+                        self.out.toasts.clear();
                         self.send(&ctx, vec![SharedFile::new(file)], target);
                     }
                 });
@@ -1118,20 +1327,14 @@ impl Shell {
         match change {
             Some((FileChange::Rename, name)) => self.rename_file = Some(RenameFile { from: name.clone(), name, error: String::new() }),
             Some((FileChange::Duplicate, name)) => {
-                let text = match copy_into(&files_dir, &files_dir.join(&name)) {
-                    Ok(copy) => format!("Made {copy}"),
-                    Err(error) => error.0,
-                };
-                open.listed_at = Instant::now() - Duration::from_secs(60);
-                self.toast(text);
+                self.copies.start(&self.ctx, vec![files_dir.join(&name)], &files_dir, |names| format!("Made {}", names.join(", ")));
             }
             Some((FileChange::Recycle, name)) => {
-                let text = match canopy_core::files::recycle(&files_dir.join(&name)) {
-                    Ok(()) => format!("Moved {name} to the Recycle Bin"),
-                    Err(error) => error.0,
-                };
                 open.listed_at = Instant::now() - Duration::from_secs(60);
-                self.toast(text);
+                match canopy_core::files::recycle(&files_dir.join(&name)) {
+                    Ok(()) => self.toast(format!("Moved {name} to the Recycle Bin")),
+                    Err(error) => self.out.problem("Canopy", error.0),
+                }
             }
             None => {}
         }
@@ -1231,7 +1434,7 @@ impl Shell {
                 Kind::Native(_) => {
                     let Some(open) = &mut self.open else { return };
                     if let Some(app) = open.apps.get_mut(&index) {
-                        let mut host = PaneHost { toasts: &mut self.toasts, slots: &self.slots, from: index, focused: focused && !busy, opens: &mut self.opens };
+                        let mut host = PaneHost { out: &mut self.out, slots: &self.slots, from: index, focused: focused && !busy, away: None };
                         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
                             ui.set_clip_rect(body);
                             canopy_ui::drawing(slot.name, || app.ui(ui, &mut host));
@@ -1248,7 +1451,7 @@ impl Shell {
                             ui.add_space(10.0);
                             if primary_button(ui, &format!("Open {}", slot.name), Mood::Ember).clicked() {
                                 if let Err(error) = std::process::Command::new(&exe).spawn() {
-                                    self.toasts.push(Toast { text: format!("{} couldn't open: {error}", exe.display()), file: None, targets: Vec::new(), at: Instant::now() });
+                                    self.out.problem(slot.name, format!("{} couldn't open: {error}", exe.display()));
                                 }
                             }
                         });
@@ -1361,6 +1564,14 @@ fn local_offset_seconds() -> i64 {
 }
 
 impl eframe::App for Shell {
+    /// Runs before every frame, and instead of it while the window is minimized.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick();
+        self.announce();
+        let lost = self.jobs().1.iter().any(|shown| !shown.job.outlives);
+        self.leaving.logic(ctx, lost);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // Ctrl+K opens quick open (and closes it); F11 fills the screen.
@@ -1380,6 +1591,13 @@ impl eframe::App for Shell {
         self.rename_file_dialog(ui);
         self.settings_dialog(ui);
         self.quick_open(&ctx);
+        self.out.problems.show(&ctx, ui.max_rect().right_top() + vec2(-12.0, 50.0));
+        if self.leaving.asking() {
+            let jobs = self.jobs().1;
+            if self.leaving.show(&ctx, "Canopy", &jobs) {
+                self.stop_all();
+            }
+        }
         // The window is named after the space, so the taskbar says where you are.
         let title = self.open.as_ref().map(|open| format!("{} · Canopy", open.space.name)).unwrap_or_else(|| "Canopy".into());
         if title != self.window_title {
@@ -1390,8 +1608,21 @@ impl eframe::App for Shell {
     }
 
     fn on_exit(&mut self) {
+        // Whatever is still going on can't be kept, but it gets a moment to clean up after itself.
+        self.stop_all();
+        let until = Instant::now() + Duration::from_secs(5);
+        while self.jobs().1.iter().any(|shown| !shown.job.outlives) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+            self.tick();
+        }
         self.close_space();
+        for space in &mut self.away {
+            for (&index, app) in &mut space.apps {
+                self.out.save(app.as_mut(), self.slots[index].name);
+            }
+        }
         canopy::videochat::shutdown();
+        Notifier::flush();
     }
 }
 
@@ -1409,9 +1640,153 @@ mod tests {
         let mut open = Open::new(space, Layout::default());
         open.pending = None;
         Shell {
-            spaces: Spaces::new(dir.join("spaces.json"), &dir), slots, open: Some(open), toasts: Vec::new(), opens: Vec::new(), space_form: None, rename_file: None, quick: None,
+            spaces: Spaces::new(dir.join("spaces.json"), &dir), slots, open: Some(open), away: Vec::new(), out: Outbox::default(),
+            copies: Copies::default(), leaving: Leaving::default(), ctx: egui::Context::default(), space_form: None, rename_file: None, quick: None,
             prefs: Prefs::default(), prefs_file: dir.join("shell.json"), window_title: String::new(), home_note: String::new(), settings: None,
         }
+    }
+
+    /// What an app in these tests has done, and whether it has work going on.
+    #[derive(Default)]
+    struct Diary {
+        ticks: usize,
+        saves: usize,
+        working: bool,
+        stopped: bool,
+        dropped: bool,
+        exports: bool,
+        fails: bool,
+    }
+
+    struct Busy(std::rc::Rc<std::cell::RefCell<Diary>>);
+
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            self.0.borrow_mut().dropped = true;
+        }
+    }
+
+    impl CanopyApp for Busy {
+        fn ui(&mut self, _: &mut Ui, _: &mut dyn Host) {}
+        fn receive(&mut self, _: Vec<SharedFile>, _: &mut dyn Host) -> canopy_ui::Receipt {
+            Default::default()
+        }
+        fn open_document(&mut self, _: &str, _: &mut dyn Host) {}
+        fn tick(&mut self, _: &egui::Context, host: &mut dyn Host) {
+            let mut diary = self.0.borrow_mut();
+            diary.ticks += 1;
+            if std::mem::take(&mut diary.exports) {
+                host.exported(PathBuf::from("C:/space/Files/clip.mp4"));
+                assert!(!host.open_in("a", "doc") || diary.ticks == 0, "External apps take no documents");
+            }
+            if std::mem::take(&mut diary.fails) {
+                host.error("No room on the disk".into());
+            }
+        }
+        fn jobs(&self) -> Vec<canopy_ui::Job> {
+            if self.0.borrow().working { vec![canopy_ui::Job::new("export", "Exporting clip", Instant::now())] } else { Vec::new() }
+        }
+        fn stop_job(&mut self, id: &str) {
+            assert_eq!(id, "export");
+            let mut diary = self.0.borrow_mut();
+            (diary.stopped, diary.working) = (true, false);
+        }
+        fn save(&mut self) -> Result<(), String> {
+            self.0.borrow_mut().saves += 1;
+            Ok(())
+        }
+    }
+
+    /// The test shell with a busy app open (but not shown) in slot 1, and the app's diary.
+    fn busy_shell() -> (Shell, std::rc::Rc<std::cell::RefCell<Diary>>) {
+        let diary = std::rc::Rc::new(std::cell::RefCell::new(Diary { working: true, ..Diary::default() }));
+        let mut shell = shell();
+        shell.open.as_mut().unwrap().apps.insert(1, Box::new(Busy(diary.clone())));
+        (shell, diary)
+    }
+
+    #[test]
+    fn an_app_out_of_sight_keeps_working_and_says_when_it_is_done() {
+        let (mut shell, diary) = busy_shell();
+        shell.tick();
+        assert_eq!(diary.borrow().ticks, 1, "it isn't shown, but it works");
+        let (owners, jobs) = shell.jobs();
+        assert_eq!((owners.as_slice(), jobs[0].app, jobs[0].job.title.as_str()), ([Owner::Here(1)].as_slice(), "b", "Exporting clip"));
+        diary.borrow_mut().exports = true;
+        shell.tick();
+        let toast = shell.out.toasts.last().unwrap();
+        assert_eq!((toast.text.as_str(), toast.file.is_some()), ("Saved clip.mp4 to Files", true));
+        assert_eq!(shell.out.ended, [Ended { title: "Export finished".into(), text: "Saved clip.mp4 to Files".into(), failed: false }]);
+        shell.stop_job(owners[0], "export");
+        assert!(diary.borrow().stopped);
+        assert!(shell.jobs().1.is_empty());
+    }
+
+    #[test]
+    fn closing_a_busy_app_only_puts_it_away() {
+        let (mut shell, diary) = busy_shell();
+        shell.close_pane(1);
+        assert!(shell.open.as_ref().unwrap().apps.contains_key(&1) && !diary.borrow().dropped);
+        assert_eq!(diary.borrow().saves, 1, "saved all the same");
+        assert!(shell.out.toasts.last().unwrap().text.contains("keeps working"));
+        diary.borrow_mut().working = false;
+        shell.close_pane(1);
+        assert!(diary.borrow().dropped, "with nothing going on it closes");
+    }
+
+    #[test]
+    fn work_carries_on_in_a_space_you_left_and_is_there_when_you_come_back() {
+        let root = std::env::temp_dir().join(format!("canopy-shell-away-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (mut shell, diary) = busy_shell();
+        shell.spaces = Spaces::new(root.join("spaces.json"), &root);
+        let space = shell.spaces.create("Stream", "leaf", None).unwrap();
+        shell.open.as_mut().unwrap().space = space.clone();
+        // An app with nothing going on closes as usual.
+        let idle = std::rc::Rc::new(std::cell::RefCell::new(Diary::default()));
+        shell.open.as_mut().unwrap().apps.insert(2, Box::new(Busy(idle.clone())));
+
+        shell.close_space();
+        assert!(idle.borrow().dropped && idle.borrow().saves == 1);
+        assert!(shell.open.is_none() && !diary.borrow().dropped);
+        let (owners, jobs) = shell.jobs();
+        assert_eq!((owners.as_slice(), jobs[0].space.as_deref()), ([Owner::Away(0, 1)].as_slice(), Some("Stream")));
+        diary.borrow_mut().exports = true;
+        shell.tick();
+        let toast = shell.out.toasts.last().unwrap();
+        assert_eq!(toast.text, "Saved clip.mp4 to Files (Stream)");
+        assert!(toast.file.is_none() && toast.targets.is_empty(), "another space's file isn't offered to this one's apps");
+
+        // Coming back finds the same app, still at it.
+        shell.open_space(&space.id);
+        assert!(shell.away.is_empty() && shell.open.as_ref().unwrap().apps.contains_key(&1) && !diary.borrow().dropped);
+        // Left again, it closes (saved) once it's done.
+        shell.close_space();
+        let saves = diary.borrow().saves;
+        shell.tick();
+        assert_eq!(shell.away.len(), 1);
+        diary.borrow_mut().working = false;
+        shell.tick();
+        assert!(shell.away.is_empty() && diary.borrow().dropped && diary.borrow().saves == saves + 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_goes_wrong_stays_up_with_whose_it_is() {
+        let (mut shell, diary) = busy_shell();
+        diary.borrow_mut().fails = true;
+        shell.tick();
+        assert_eq!(shell.out.problems.texts(), ["No room on the disk"]);
+        assert!(shell.out.ended[0].failed && shell.out.ended[0].title.starts_with("b:"));
+        assert!(shell.out.toasts.is_empty());
+    }
+
+    #[test]
+    fn closing_for_good_stops_what_is_going_on_and_saves() {
+        let (mut shell, diary) = busy_shell();
+        eframe::App::on_exit(&mut shell);
+        let diary = diary.borrow();
+        assert!(diary.stopped && diary.saves >= 1, "stopped, then saved");
     }
 
     #[test]
@@ -1482,6 +1857,6 @@ mod tests {
         let mut shell = shell();
         shell.send(&ctx, vec![SharedFile::new("C:/clips/clip.mp4")], 1);
         assert_eq!(panes(&shell), (vec![1], Some(1)));
-        assert!(shell.toasts.last().is_some_and(|toast| toast.text.contains("isn't in Canopy yet")));
+        assert!(shell.out.toasts.last().is_some_and(|toast| toast.text.contains("isn't in Canopy yet")));
     }
 }
