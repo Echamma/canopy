@@ -25,6 +25,9 @@ pub struct Job {
     pub progress: Option<f32>,
     /// When it got going; None while it waits its turn.
     pub started: Option<Instant>,
+    /// How far along it was then: 0, unless it was going already when it was first seen. The time left is worked out
+    /// from there.
+    pub from: f32,
     /// Whether it can be stopped.
     pub stops: bool,
     /// Whether it carries on after the window closes (Video Chat's engine does), so closing doesn't have to ask.
@@ -34,7 +37,7 @@ pub struct Job {
 impl Job {
     /// Work that's going on and can be stopped, with nothing known yet about how far along it is.
     pub fn new(id: impl Into<String>, title: impl Into<String>, started: Instant) -> Self {
-        Self { id: id.into(), title: title.into(), detail: String::new(), progress: None, started: Some(started), stops: true, outlives: false }
+        Self { id: id.into(), title: title.into(), detail: String::new(), progress: None, started: Some(started), from: 0.0, stops: true, outlives: false }
     }
 
     /// What the list says under its title: "42% · about 3 min left".
@@ -51,7 +54,7 @@ impl Job {
             parts.push(self.detail.clone());
         }
         match self.progress {
-            Some(progress) => parts.extend(time_left(progress, elapsed)),
+            Some(progress) => parts.extend(time_left(progress, self.from, elapsed)),
             None => parts.push(clock(elapsed)),
         }
         parts.join(" · ")
@@ -63,12 +66,14 @@ fn percent(progress: f32) -> String {
     format!("{}%", ((progress.clamp(0.0, 1.0) * 100.0) as u32).min(99))
 }
 
-/// Roughly how much longer, once there's enough to go on. The steps are coarse, so it doesn't jump about.
-fn time_left(progress: f32, elapsed: Duration) -> Option<String> {
-    if progress < 0.02 || elapsed < Duration::from_secs(4) {
+/// Roughly how much longer, once there's enough to go on: how long it took from `from` to `progress`. The steps are
+/// coarse, so it doesn't jump about.
+fn time_left(progress: f32, from: f32, elapsed: Duration) -> Option<String> {
+    let gone = progress - from;
+    if gone < 0.02 || elapsed < Duration::from_secs(4) {
         return None;
     }
-    let left = elapsed.as_secs_f64() * (1.0 - progress.min(1.0) as f64) / progress as f64;
+    let left = elapsed.as_secs_f64() * (1.0 - progress.min(1.0) as f64) / gone as f64;
     let minutes = (left / 60.0).ceil() as u64;
     Some(if left < 10.0 {
         "a few seconds left".into()
@@ -431,7 +436,7 @@ mod tests {
 
     #[test]
     fn the_time_left_is_rough_on_purpose() {
-        let left = |progress: f32, seconds: u64| time_left(progress, Duration::from_secs(seconds));
+        let left = |progress: f32, seconds: u64| time_left(progress, 0.0, Duration::from_secs(seconds));
         assert_eq!(left(0.01, 600), None, "not enough done");
         assert_eq!(left(0.5, 3), None, "not enough time");
         assert_eq!(left(0.95, 100).as_deref(), Some("a few seconds left"));
@@ -439,6 +444,9 @@ mod tests {
         assert_eq!(left(0.5, 61).as_deref(), Some("about 2 min left"));
         assert_eq!(left(0.25, 1200).as_deref(), Some("about 1 h left"));
         assert_eq!(left(0.1, 567).as_deref(), Some("about 1 h 25 min left"));
+        // Already half done when it was first seen: a minute for the next 10% is four more for the rest.
+        assert_eq!(time_left(0.6, 0.5, Duration::from_secs(60)).as_deref(), Some("about 4 min left"));
+        assert_eq!(time_left(0.51, 0.5, Duration::from_secs(60)), None);
         assert_eq!((clock(Duration::from_secs(42)), clock(Duration::from_secs(3723))), ("0:42".into(), "1:02:03".into()));
     }
 
