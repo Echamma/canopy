@@ -71,6 +71,10 @@ Native apps implement `canopy_ui::CanopyApp`. Menu sends and command-line opens 
 
 Keys for stock services and the person's own media folders are set once, in Canopy's Settings (the gear at the top right), for every space and app: `canopy_core::settings::Settings::load()` reads `<profile>\settings.json` (`CANOPY_PROFILE`, else `%APPDATA%\Canopy`), whether the app runs inside Canopy or alone. Fields: `giphyKey`, `pixabayKey`, `freesoundKey`, `sounds`, `pictures`, `videos`. An app that runs alone can show the same form with `canopy_ui::shared_settings_ui` and `save()`. StreamCuts' Codex looks in the folders before it uses a key.
 
+## Crash logs
+
+When native Canopy, or an app running alone, crashes, what happened is written first to a text file in the profile folder: `<profile>\crashes\Canopy 2026-11-30 10-21-31.txt` (`%APPDATA%\Canopy\crashes`, or under `CANOPY_PROFILE`). It has the message and where it happened, the app that was drawing, the thread (a crash on the main one closes the program), the exe and its date, and what was running. The newest 20 are kept, and they stay on the computer. `run_standalone` and Canopy's `main` turn this on (`canopy_ui::log_crashes`), and Canopy draws each app inside `canopy_ui::drawing`, so an app has nothing to do. Release builds keep functions' names for these logs (`strip = "debuginfo"`).
+
 ## Native apps: editing a picture in Folio and getting it back
 
 `Host::open_in(app, document)` shows another app and calls its `open_document(document)`. Besides project ids, Folio and StreamCuts use it for a round trip:
@@ -94,5 +98,5 @@ What each app takes:
 | --- | --- |
 | Forma | PNG, JPEG, WebP, SVG, MP4, WebM and Ogg video (as layers), `.forma` and Forma `.json` projects |
 | Folio | PNG, JPEG and WebP under 15 MB (as movable image layers), `.folio.json` projects |
-| StreamCuts | pictures, video and audio (added at the playhead of the open project) |
+| StreamCuts | pictures (SVGs too), video and audio (added at the playhead of the open project) |
 | Moodie | PNG, JPEG and WebP images, plus MP4, MOV, WebM, MKV, M4V and AVI videos (placed on its infinite canvas with the drop point) |
