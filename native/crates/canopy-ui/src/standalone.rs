@@ -77,6 +77,7 @@ impl eframe::App for Standalone {
 
 /// Opens the app alone, with its standalone folders (Documents and AppData). Files given on the command line open in it.
 pub fn run_standalone(descriptor: &'static AppDescriptor) -> eframe::Result {
+    crate::log_crashes(descriptor.name);
     let mut viewport = egui::ViewportBuilder::default().with_title(descriptor.name).with_inner_size([1440.0, 900.0]).with_min_inner_size([960.0, 640.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(descriptor.icon_png) {
         viewport = viewport.with_icon(icon);

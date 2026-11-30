@@ -11,7 +11,8 @@ license = "UNLICENSED"
 # Dependencies (image decoding, egui) are much faster optimized; Canopy's own code stays quick to rebuild.
 opt-level = 2
 
-# Release builds: drop debug symbols and let the linker see across crates, which roughly halves the exe.
+# Release builds: let the linker see across crates and drop debug symbols, which roughly halves the exe. Functions'
+# names stay: without them (strip = true) a crash log (canopy-ui's crash.rs) says <unknown> all the way down.
 [profile.release]
-strip = true
+strip = "debuginfo"
 lto = "thin"

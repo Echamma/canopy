@@ -4,6 +4,7 @@
 //! opens it in its own window, which is what each app's own exe does.
 
 mod app;
+mod crash;
 mod paint;
 mod popup;
 mod standalone;
@@ -12,6 +13,7 @@ mod widgets;
 
 pub use app::*;
 pub use canopy_core;
+pub use crash::{drawing, log_crashes};
 pub use eframe::{self, egui};
 pub use paint::*;
 pub use standalone::run_standalone;

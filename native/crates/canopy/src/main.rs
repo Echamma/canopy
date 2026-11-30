@@ -6,6 +6,7 @@ mod quick;
 mod shell;
 
 fn main() -> eframe::Result {
+    canopy_ui::log_crashes("Canopy");
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Canopy")
         .with_inner_size([1480.0, 920.0])

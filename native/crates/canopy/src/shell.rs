@@ -1234,7 +1234,7 @@ impl Shell {
                         let mut host = PaneHost { toasts: &mut self.toasts, slots: &self.slots, from: index, focused: focused && !busy, opens: &mut self.opens };
                         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
                             ui.set_clip_rect(body);
-                            app.ui(ui, &mut host);
+                            canopy_ui::drawing(slot.name, || app.ui(ui, &mut host));
                         });
                     }
                 }
