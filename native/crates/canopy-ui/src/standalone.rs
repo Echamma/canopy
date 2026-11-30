@@ -1,7 +1,7 @@
 //! Runs one app in its own window: what each app's own exe does when it isn't inside Canopy.
 
 use crate::app::{AppDescriptor, CanopyApp, Host, SharedFile};
-use crate::jobs::{Ended, JobsChoice, Leaving, Problems, ShownJob, jobs_button};
+use crate::jobs::{Ended, JobsChoice, LONG_WORK, Leaving, Problems, ShownJob, jobs_button};
 use crate::notify::Notifier;
 use crate::paint::paint_ground;
 use crate::theme::{Mood, color, font, install};
@@ -27,8 +27,10 @@ impl Host for Alone {
         self.ended.push(Ended { title: "Export finished".into(), text: name.clone(), failed: false });
         self.toast(format!("Saved {name} to {folder}"));
     }
-    fn done(&mut self, text: String) {
-        self.ended.push(Ended { title: self.name.into(), text: text.clone(), failed: false });
+    fn done(&mut self, text: String, started: Instant) {
+        if started.elapsed() >= LONG_WORK {
+            self.ended.push(Ended { title: self.name.into(), text: text.clone(), failed: false });
+        }
         self.toast(text);
     }
     fn error(&mut self, text: String) {

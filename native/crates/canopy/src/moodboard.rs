@@ -650,12 +650,12 @@ impl Moodboard {
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => Err(format!("Adding {} stopped unexpectedly.", import.name)),
             };
-            ready.push((import.name.clone(), import.board.clone(), import.watch.stopped(), result));
+            ready.push((import.name.clone(), import.board.clone(), import.started, import.watch.stopped(), result));
             false
         });
-        for (name, board, stopped, result) in ready {
+        for (name, board, started, stopped, result) in ready {
             match result.and_then(|card| self.place_card(&board, card)) {
-                Ok(Some(board)) => host.done(format!("Added {name} to {board}")),
+                Ok(Some(board)) => host.done(format!("Added {name} to {board}"), started),
                 // The board was deleted in the meantime.
                 Ok(None) => {}
                 Err(_) if stopped => host.toast(format!("Stopped adding {name}")),

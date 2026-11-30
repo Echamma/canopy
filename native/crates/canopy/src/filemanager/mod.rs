@@ -9,8 +9,9 @@ mod dragout;
 pub mod notes;
 
 use crate::videochat::engine;
-use canopy_ui::canopy_core::files::{Kind, copy_into, kind_of, recycle, safe_file_name, unique_name, write_atomic};
-use canopy_ui::{Accent, AppDescriptor, CanopyApp, Document, Host, Icon, Mood, Place, Receipt, SharedFile, color, font, icon_button, muted, primary_button, quiet_button, section_label};
+use crate::copying::Copies;
+use canopy_ui::canopy_core::files::{Kind, kind_of, recycle, safe_file_name, unique_name, write_atomic};
+use canopy_ui::{Accent, AppDescriptor, CanopyApp, Document, Host, Icon, Job, Mood, Place, Receipt, SharedFile, color, font, icon_button, muted, primary_button, quiet_button, section_label};
 use egui::{Align, Align2, Color32, Layout, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, UiBuilder, pos2, vec2};
 use notes::{Note, Notes, Rendered};
 use serde::{Deserialize, Serialize};
@@ -236,6 +237,10 @@ pub struct FileManager {
     /// The file whose rename dialog has had its name selected, so that happens once as it opens.
     rename_selected: Option<PathBuf>,
     toasts: Vec<String>,
+    errors: Vec<String>,
+    copies: Copies,
+    /// The file whose words couldn't be saved last time, which has been said.
+    unsaved: Option<PathBuf>,
     /// This pane has the keyboard and no dialog is up.
     focused: bool,
     /// The row the arrow keys are on, and a row to scroll to once.
@@ -318,6 +323,9 @@ impl FileManager {
             compact_view: CompactView::Files,
             codex_dialog: None,
             toasts: Vec::new(),
+            errors: Vec::new(),
+            copies: Copies::default(),
+            unsaved: None,
         }
     }
 
@@ -438,11 +446,17 @@ impl FileManager {
         if let Some((path, note, Some(_))) = self.draft.clone() {
             match self.save_note(&path, &note) {
                 Ok(()) => {
+                    self.unsaved = None;
                     if let Some(draft) = &mut self.draft {
                         draft.2 = None;
                     }
                 }
-                Err(error) => self.toasts.push(format!("Couldn't save the title and description: {error}")),
+                // It keeps being tried, which only has to be said once.
+                Err(_) if self.unsaved.as_ref() == Some(&path) => {}
+                Err(error) => {
+                    self.errors.push(format!("Couldn't save the title and description: {error}"));
+                    self.unsaved = Some(path);
+                }
             }
         }
     }
@@ -489,7 +503,7 @@ impl FileManager {
         match dragout::drag_files(files.iter().map(|f| f.path.clone()).collect(), image) {
             Ok(true) if !caption.is_empty() => self.toasts.push("Dropped. Its description is on the clipboard: paste it with Ctrl+V".into()),
             Ok(_) => {}
-            Err(error) => self.toasts.push(format!("Couldn't drag it out: {error}")),
+            Err(error) => self.errors.push(format!("Couldn't drag it out: {error}")),
         }
     }
 
@@ -773,6 +787,51 @@ mod tests {
         assert_eq!(selected_thread_id(&format!("codex://threads/{chat}?prompt=run")), None);
     }
 
+    #[test]
+    fn dropped_files_are_copied_in_the_background_and_problems_stay_up() {
+        use crate::testing::Said;
+        let dir = tempfile::tempdir().unwrap();
+        let (from, here) = (dir.path().join("from"), dir.path().join("here"));
+        std::fs::create_dir_all(from.join("folder")).unwrap();
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::write(from.join("a.txt"), "a").unwrap();
+        std::fs::write(here.join("b.txt"), "b").unwrap();
+        let ctx = egui::Context::default();
+        let place = Place { projects_dir: here.clone(), data_dir: here.clone(), exports_dir: here.clone(), space: None };
+        let mut manager = FileManager::new(place, &ctx);
+        manager.notes = Notes::load(dir.path().join("test-notes.json"));
+        manager.location = Location::Folder(here.clone());
+        let file = |path: PathBuf| SharedFile::new(path);
+        let mut said = Said::default();
+
+        let receipt = manager.receive(vec![file(here.join("b.txt"))], &mut said);
+        assert_eq!((receipt.accepted, receipt.note.as_deref()), (0, Some("Nothing to copy: it's already here")));
+        let receipt = manager.receive(vec![file(from.join("folder"))], &mut said);
+        assert_eq!((receipt.accepted, receipt.note.as_deref()), (0, Some("Only files can be copied here, not folders")));
+        assert!(manager.jobs().is_empty());
+        let receipt = manager.receive(vec![file(from.join("a.txt")), file(from.join("folder"))], &mut said);
+        assert_eq!((receipt.accepted, receipt.note.as_deref()), (1, Some("Copying a.txt here, but not the folders")));
+        assert_eq!(manager.jobs()[0].title, "Copying a.txt");
+        let until = Instant::now() + Duration::from_secs(20);
+        while !manager.jobs().is_empty() && Instant::now() < until {
+            manager.tick(&ctx, &mut said);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!((said.done, said.errors.len()), (vec!["Copied a.txt".to_owned()], 0));
+        assert!(here.join("a.txt").is_file() && manager.listed_at.elapsed() > Duration::from_secs(60));
+
+        // Words that can't be saved are tried again, but it's said once.
+        let mut said = Said::default();
+        std::fs::create_dir(dir.path().join("test-notes.json")).unwrap();
+        for _ in 0..3 {
+            manager.draft = Some((here.join("a.txt"), Note { title: "A".into(), description: String::new() }, Some(Instant::now())));
+            manager.commit_draft();
+            manager.tick(&ctx, &mut said);
+        }
+        assert_eq!(said.errors.len(), 1, "{:?}", said.errors);
+        assert!(said.errors[0].starts_with("Couldn't save the title and description"));
+    }
+
     /// Writes to the real clipboard: run alone with `--ignored`, and save the clipboard first.
     #[test]
     #[cfg(windows)]
@@ -809,9 +868,6 @@ impl CanopyApp for FileManager {
             self.commit_draft();
         } else if self.draft.as_ref().is_some_and(|d| d.2.is_some()) {
             self.ctx.request_repaint_after(Duration::from_millis(750));
-        }
-        for toast in self.toasts.drain(..) {
-            host.toast(toast);
         }
         self.ctx.request_repaint_after(Duration::from_secs(2));
         self.focused = host.focused() && self.rename.is_none() && self.codex_dialog.is_none();
@@ -885,22 +941,58 @@ impl CanopyApp for FileManager {
             receipt.note = Some("Open a folder to copy files into it".into());
             return receipt;
         };
+        let mut copied = Vec::new();
         for file in files {
             if file.path.parent() == Some(dir.as_path()) {
                 continue; // Dropped back where it came from.
             }
-            match copy_into(&dir, &file.path) {
-                Ok(_) => receipt.accepted += 1,
-                Err(_) => receipt.skipped.push(file.name),
+            if file.path.is_file() {
+                copied.push(file.path);
+            } else {
+                receipt.skipped.push(file.name);
             }
         }
-        receipt.note = Some(match receipt.accepted {
-            0 => "Nothing to copy: it's already here".into(),
-            1 => "Copied it here".into(),
-            n => format!("Copied {n} files here"),
+        receipt.accepted = copied.len();
+        let copying = match copied.as_slice() {
+            [] => None,
+            [one] => Some(format!("Copying {} here", one.file_name().unwrap_or_default().to_string_lossy())),
+            more => Some(format!("Copying {} files here", more.len())),
+        };
+        receipt.note = Some(match (copying, receipt.skipped.is_empty()) {
+            (None, true) => "Nothing to copy: it's already here".into(),
+            (None, false) => "Only files can be copied here, not folders".into(),
+            (Some(copying), true) => copying,
+            (Some(copying), false) => format!("{copying}, but not the folders"),
         });
-        self.listed_at = Instant::now() - Duration::from_secs(600);
+        self.copies.start(&self.ctx, copied, &dir, |names| match names {
+            [one] => format!("Copied {one}"),
+            more => format!("Copied {} files", more.len()),
+        });
         receipt
+    }
+
+    fn tick(&mut self, _: &egui::Context, host: &mut dyn Host) {
+        for copied in self.copies.finished() {
+            if let Some(text) = copied.said {
+                host.done(text, copied.started);
+            }
+            self.errors.extend(copied.problem);
+            self.listed_at = Instant::now() - Duration::from_secs(600);
+        }
+        for toast in self.toasts.drain(..) {
+            host.toast(toast);
+        }
+        for error in self.errors.drain(..) {
+            host.error(error);
+        }
+    }
+
+    fn jobs(&self) -> Vec<Job> {
+        self.copies.jobs()
+    }
+
+    fn stop_job(&mut self, id: &str) {
+        self.copies.stop(id);
     }
 
     fn open_document(&mut self, _: &str, _: &mut dyn Host) {}
@@ -1183,7 +1275,7 @@ impl FileManager {
                                 self.rename = Some((folder.clone(), folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
                                 self.listed_at = Instant::now() - Duration::from_secs(600);
                             }
-                            Err(error) => self.toasts.push(format!("Couldn't make a folder here: {error}")),
+                            Err(error) => self.errors.push(format!("Couldn't make a folder here: {error}")),
                         }
                     }
                     let pinned = self.prefs.pinned.contains(&dir);
@@ -1427,12 +1519,9 @@ impl FileManager {
             self.rename = Some((entry.path.clone(), entry.name.clone()));
         }
         if let Some(entry) = duplicated {
-            match entry.path.parent().map(|dir| copy_into(dir, &entry.path)) {
-                Some(Ok(copy)) => self.toasts.push(format!("Made {copy}")),
-                Some(Err(error)) => self.toasts.push(error.0),
-                None => {}
+            if let Some(dir) = entry.path.parent() {
+                self.copies.start(&self.ctx, vec![entry.path.clone()], dir, |names| format!("Made {}", names.join(", ")));
             }
-            self.listed_at = Instant::now() - Duration::from_secs(600);
         }
         if let Some(entry) = recycled {
             // The file that was right-clicked goes, with the rest of the selection when it's part of it.
@@ -1626,7 +1715,7 @@ impl FileManager {
                     self.draft = None;
                     self.listed_at = Instant::now() - Duration::from_secs(600);
                 }
-                Err(error) => self.toasts.push(format!("Couldn't rename it: {error}")),
+                Err(error) => self.errors.push(format!("Couldn't rename it: {error}")),
             }
         }
     }

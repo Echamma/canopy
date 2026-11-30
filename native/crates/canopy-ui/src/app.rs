@@ -6,6 +6,7 @@ use crate::theme::Accent;
 use canopy_core::files::{Kind, kind_of};
 use canopy_core::spaces::SpacePaths;
 use std::path::PathBuf;
+use std::time::Instant;
 
 /// A file handed to an app: dragged from Canopy's sidebar, sent from a menu, or dropped from Explorer.
 #[derive(Debug, Clone, PartialEq)]
@@ -107,8 +108,9 @@ pub trait Host {
     /// A file the app just finished writing to its exports folder. Canopy offers to send it on to the other apps, and
     /// when its window isn't in front, shows a Windows notification.
     fn exported(&mut self, path: PathBuf);
-    /// Long work is done ("Added 12 captions"): a toast, and a Windows notification when the window isn't in front.
-    fn done(&mut self, text: String) {
+    /// Work that began at `started` is done ("Added 12 captions"): a toast, and when it took a while
+    /// ([`crate::LONG_WORK`]) and the window isn't in front, a Windows notification.
+    fn done(&mut self, text: String, _started: Instant) {
         self.toast(text);
     }
     /// Something went wrong. Unlike a toast, which is gone in seconds, it stays up until it's dismissed, and it's a

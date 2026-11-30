@@ -5,7 +5,7 @@ use canopy::copying::Copies;
 use canopy_core::files::{FileEntry, list_files};
 use canopy_core::spaces::{Space, SpacePaths, Spaces};
 use canopy_ui::{
-    Accent, AppDescriptor, CanopyApp, Document, DraggedFiles, Ended, Host, Icon, JobsChoice, Leaving, Mood, Notifier, Problems, Row, RowMark, SharedFile,
+    Accent, AppDescriptor, CanopyApp, Document, DraggedFiles, Ended, Host, Icon, JobsChoice, LONG_WORK, Leaving, Mood, Notifier, Problems, Row, RowMark, SharedFile,
     ShownJob, SpaceInfo, color, font, format_size, icon_button, jobs_button, leaf, leaf_with_initial, paint_ground, pill, primary_button, quiet_button,
     section_label, show_window,
 };
@@ -86,6 +86,14 @@ impl Outbox {
         self.toasts.push(Toast { text: text.into(), file: None, targets: Vec::new(), at: Instant::now() });
     }
 
+    /// Work that began at `started` is done in `from` (an app).
+    fn done(&mut self, from: &str, text: String, started: Instant) {
+        if started.elapsed() >= LONG_WORK {
+            self.ended.push(Ended { title: from.into(), text: text.clone(), failed: false });
+        }
+        self.toast(text);
+    }
+
     fn problem(&mut self, from: &str, text: impl Into<String>) {
         let text = text.into();
         self.ended.push(Ended { title: format!("{from}: something went wrong"), text: text.clone(), failed: true });
@@ -134,10 +142,9 @@ impl Host for PaneHost<'_> {
         self.out.ended.push(Ended { title: "Export finished".into(), text: text.clone(), failed: false });
         self.out.toasts.push(Toast { text, file: self.away.is_none().then_some(path), targets, at: Instant::now() });
     }
-    fn done(&mut self, text: String) {
+    fn done(&mut self, text: String, started: Instant) {
         let text = self.placed(text);
-        self.out.ended.push(Ended { title: self.slots[self.from].name.into(), text: text.clone(), failed: false });
-        self.out.toast(text);
+        self.out.done(self.slots[self.from].name, text, started);
     }
     fn error(&mut self, text: String) {
         let text = self.placed(text);
@@ -367,8 +374,7 @@ impl Shell {
         });
         for copied in self.copies.finished() {
             if let Some(text) = copied.said {
-                self.out.ended.push(Ended { title: "Canopy".into(), text: text.clone(), failed: false });
-                self.out.toast(text);
+                self.out.done("Canopy", text, copied.started);
             }
             if let Some(problem) = copied.problem {
                 self.out.problem("Canopy", problem);
@@ -1724,6 +1730,16 @@ mod tests {
         shell.stop_job(owners[0], "export");
         assert!(diary.borrow().stopped);
         assert!(shell.jobs().1.is_empty());
+    }
+
+    #[test]
+    fn only_work_that_took_a_while_gets_a_notification() {
+        let mut out = Outbox::default();
+        out.done("Moodie", "Added a.mp4".into(), Instant::now());
+        assert!(out.ended.is_empty());
+        out.done("Moodie", "Added b.mp4".into(), Instant::now() - LONG_WORK);
+        assert_eq!(out.ended, [Ended { title: "Moodie".into(), text: "Added b.mp4".into(), failed: false }]);
+        assert_eq!(out.toasts.iter().map(|toast| toast.text.as_str()).collect::<Vec<_>>(), ["Added a.mp4", "Added b.mp4"]);
     }
 
     #[test]

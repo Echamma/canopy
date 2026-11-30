@@ -19,7 +19,7 @@ pub(crate) mod testing {
             self.toasts.push(text);
         }
         fn exported(&mut self, _: std::path::PathBuf) {}
-        fn done(&mut self, text: String) {
+        fn done(&mut self, text: String, _: std::time::Instant) {
             self.done.push(text);
         }
         fn error(&mut self, text: String) {

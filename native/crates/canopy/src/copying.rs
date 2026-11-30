@@ -37,6 +37,7 @@ pub struct Copied {
     pub said: Option<String>,
     /// Which couldn't be copied, and why.
     pub problem: Option<String>,
+    pub started: Instant,
 }
 
 impl Copies {
@@ -96,6 +97,7 @@ impl Copies {
                     _ => Some((copying.said)(&names)),
                 },
                 problem: (!problems.is_empty()).then(|| problems.join("\n")),
+                started: copying.started,
             });
             false
         });
@@ -163,6 +165,7 @@ mod tests {
                 dir: files.clone(),
                 said: Some("Added a.txt and b.txt".into()),
                 problem: Some("from couldn't be copied: Only files can be added.".into()),
+                started: jobs[0].started.unwrap(),
             }]
         );
         assert!(copies.jobs().is_empty());
@@ -182,8 +185,9 @@ mod tests {
         assert_eq!(copies.jobs()[0].title, "Copying big.mp4");
         copies.stop("another one");
         assert!(copies.finished().is_empty());
-        copies.stop(&copies.jobs()[0].id);
-        assert_eq!(wait(&mut copies), [Copied { dir: files.clone(), said: Some("Stopped copying".into()), problem: None }]);
+        let job = copies.jobs().remove(0);
+        copies.stop(&job.id);
+        assert_eq!(wait(&mut copies), [Copied { dir: files.clone(), said: Some("Stopped copying".into()), problem: None, started: job.started.unwrap() }]);
         // Stopped before it began, there isn't even a folder.
         assert_eq!(std::fs::read_dir(&files).map_or(0, |found| found.count()), 0, "nothing half done");
         std::fs::remove_dir_all(dir).unwrap();

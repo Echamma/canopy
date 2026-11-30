@@ -12,6 +12,11 @@ use std::time::{Duration, Instant};
 /// Work that's over sooner than this never shows, so the button doesn't flash by.
 const SHOW_AFTER: Duration = Duration::from_millis(600);
 
+/// Work that took this long gets a Windows notification when it's done, for someone who has moved on to another window.
+/// Anything quicker is over while whoever started it is still looking, even with another window in front: a file
+/// dropped from Explorer leaves Explorer there.
+pub const LONG_WORK: Duration = Duration::from_secs(5);
+
 /// Something that takes a while, as the app doing it describes it whenever it's asked ([`crate::CanopyApp::jobs`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Job {
