@@ -9,6 +9,7 @@ mod jobs;
 mod notify;
 mod paint;
 mod popup;
+pub mod reveal;
 mod standalone;
 mod theme;
 mod widgets;

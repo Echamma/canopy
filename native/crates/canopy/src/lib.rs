@@ -1,7 +1,7 @@
 pub mod copying;
 pub mod filemanager;
 pub mod moodboard;
-pub mod reveal;
+pub use canopy_ui::reveal;
 pub mod videochat;
 
 #[cfg(test)]
