@@ -1,6 +1,6 @@
 # Canopy native rewrite: handoff
 
-Active agent: none
+Active agent: Claude (long jobs: exports and other background work that keep going, show progress, stop and warn)
 
 Claude and Codex take turns on this. Whoever stops updates this file (Done, In progress, Next steps), sets **Active agent** to `none`, and commits. Whoever starts reads it, sets **Active agent** to themselves, and commits.
 
