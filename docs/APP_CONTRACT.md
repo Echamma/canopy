@@ -73,7 +73,26 @@ Keys for stock services and the person's own media folders are set once, in Cano
 
 ## Crash logs
 
-When native Canopy, or an app running alone, crashes, what happened is written first to a text file in the profile folder: `<profile>\crashes\Canopy 2026-11-30 10-21-31.txt` (`%APPDATA%\Canopy\crashes`, or under `CANOPY_PROFILE`). It has the message and where it happened, the app that was drawing, the thread (a crash on the main one closes the program), the exe and its date, and what was running. The newest 20 are kept, and they stay on the computer. `run_standalone` and Canopy's `main` turn this on (`canopy_ui::log_crashes`), and Canopy draws each app inside `canopy_ui::drawing`, so an app has nothing to do. Release builds keep functions' names for these logs (`strip = "debuginfo"`).
+When native Canopy, or an app running alone, crashes, what happened is written first to a text file in the profile folder: `<profile>\crashes\Canopy 2026-11-30 10-21-31.txt` (`%APPDATA%\Canopy\crashes`, or under `CANOPY_PROFILE`). It has the message and where it happened, the app whose code was running, the thread (a crash on the main one closes the program), the exe and its date, and what was running. The newest 20 are kept, and they stay on the computer. `run_standalone` and Canopy's `main` turn this on (`canopy_ui::log_crashes`), and Canopy draws (and ticks) each app inside `canopy_ui::drawing`, so an app has nothing to do. Release builds keep functions' names for these logs (`strip = "debuginfo"`).
+
+## Native apps: long work
+
+`CanopyApp::ui` only runs while an app is on screen. Anything that takes a while (exports, transcripts, big copies, waiting for another program) goes on a thread, and three methods, which do nothing by default, keep it going and visible:
+
+| Method | Purpose |
+| --- | --- |
+| `tick(ctx, host)` | Called for every open app, on screen or not, whenever Canopy wakes up, before any `ui`, and also while the window is minimized. Take in what's finished, start what's next and autosave here, **not in `ui`**. Draw nothing. Threads wake Canopy with `ctx.request_repaint()` when they're done; while there are jobs it also looks every second. |
+| `jobs()` | The long work going on, as `canopy_ui::Job`: an `id` that stays the same, a title ("Exporting Trip"), a `detail` ("Listening, on the graphics card"), `progress` from 0 to 1 (`None` when there's no telling), and `started` (`None` while it waits its turn). For work that was already going when it was first seen, `from` is how far along it was, so the time left is right. It's called often, so keep it quick. |
+| `stop_job(id)` | Stops one of them. It leaves `jobs()` once it has cleaned up after itself, leaving nothing half done. Set `stops: false` for work that can't be stopped: there's no Stop button then, but when Canopy closes `stop_job` is still called and should just drop it. |
+
+Canopy lists all the jobs behind a button in the top bar (and on Where to?); an app running alone has it at the bottom right. Jobs shorter than 0.6 s don't show. Closing the window asks first: keep it open, close when it's done (minimized until then), or stop everything and close. If something fails meanwhile, the window doesn't close by itself. Work that carries on after Canopy closes (Video Chat's engine downloads and transcribes by itself) sets `outlives: true`, and doesn't hold closing up.
+
+- **Leaving a space, or closing an app's pane,** saves the app but keeps it running out of sight while it has jobs, and coming back shows the same one. It closes by itself once its work is done. When all its jobs outlive it, one open copy of the app is enough, so a second one isn't kept for them, and such a job is listed once.
+- **Keep results with what they're for.** Another project can be open, or a clip moved, by the time work is done. Remember which project (and clip) it was for, and put the result there. StreamCuts does this for captions, and keeps an edit by Codex until its project is opened.
+- **Saying how it went:** `host.exported(path)` for a new file in `exports_dir`, `host.done(text, started)` for other finished work, and `host.error(text)` for what went wrong. An error stays on a card until it's dismissed; a `toast` is gone after 5 s, so it's only for things that don't matter if they're missed. When the window isn't in front, exports and errors also show as Windows notifications, and so does `done` for work that took 5 s or more (`canopy_ui::LONG_WORK`; a file dropped from Explorer leaves Explorer in front, so quick work would always have one). Say a repeating problem, such as a failing autosave, once until it works again, and keep trying.
+- **Saving:** edits only count as saved once they are. Don't open another project when the open one can't be saved.
+
+Notifications show as "Canopy", or the app's own name when it runs alone, with the icon kept in `<profile>\icons`. Set `CANOPY_NO_NOTIFICATIONS=1` in tests and scratch runs so none appear. Use `canopy::copying::Copies` (in the Canopy crate) or `canopy_core::files::copy_watched` (anywhere) to copy big files, and `canopy_ui::reveal` to show things in Explorer.
 
 ## Native apps: editing a picture in Folio and getting it back
 
