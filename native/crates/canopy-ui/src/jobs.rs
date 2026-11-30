@@ -156,7 +156,8 @@ pub fn jobs_button(ui: &mut Ui, jobs: &[ShownJob], closing: bool) -> Option<Jobs
         .frame(solid(ui))
         .show(|ui| {
             ui.set_width(360.0);
-            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            // Without a least height it would keep the one it opened with, whatever came after.
+            egui::ScrollArea::vertical().min_scrolled_height(420.0).max_height(420.0).show(ui, |ui| {
                 for (index, shown) in jobs.iter().enumerate() {
                     if index > 0 {
                         ui.separator();
@@ -379,7 +380,7 @@ impl Leaving {
             ui.label(RichText::new("Still working").font(font::display(22.0)));
             ui.label(muted(format!("Closing {program} now would stop this, and it would have to start over:")));
             ui.add_space(8.0);
-            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().min_scrolled_height(260.0).max_height(260.0).show(ui, |ui| {
                 for shown in jobs.iter().filter(|shown| !shown.job.outlives) {
                     row(ui, shown, now, false);
                     ui.add_space(6.0);
@@ -460,6 +461,47 @@ mod tests {
         assert_eq!(time_left(0.6, 0.5, Duration::from_secs(60)).as_deref(), Some("about 4 min left"));
         assert_eq!(time_left(0.51, 0.5, Duration::from_secs(60)), None);
         assert_eq!((clock(Duration::from_secs(42)), clock(Duration::from_secs(3723))), ("0:42".into(), "1:02:03".into()));
+    }
+
+    /// Draws the button with some jobs (and whatever it opens). Returns the texts there, each with whether all of it
+    /// can be seen.
+    fn button_frame(ctx: &Context, jobs: &[ShownJob], events: Vec<egui::Event>) -> Vec<(String, Rect, bool)> {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 900.0));
+        let input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            jobs_button(ui, jobs, false);
+        });
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            if let Shape::Text(text) = &shape.shape {
+                let rect = text.visual_bounding_rect();
+                texts.push((text.galley.text().to_owned(), rect, shape.clip_rect.contains_rect(rect)));
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn the_list_shows_every_job_also_those_that_come_while_its_open() {
+        let ctx = Context::default();
+        crate::install(&ctx);
+        let long_ago = Instant::now() - Duration::from_secs(60);
+        let jobs = |count: usize| -> Vec<ShownJob> {
+            let job = |n| Job { progress: Some(0.1), ..Job::new(format!("job-{n}"), format!("Exporting part {n}"), long_ago) };
+            (0..count).map(|n| ShownJob { app: "StreamCuts", accent: Accent::Leaf, space: None, job: job(n) }).collect()
+        };
+        let button = button_frame(&ctx, &jobs(1), Vec::new()).remove(0).1.center();
+        let press = |pressed| egui::Event::PointerButton { pos: button, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        button_frame(&ctx, &jobs(1), vec![egui::Event::PointerMoved(button), press(true), press(false)]);
+        for count in [1, 2, 3, 5, 2] {
+            let mut texts = Vec::new();
+            for _ in 0..6 {
+                texts = button_frame(&ctx, &jobs(count), Vec::new());
+            }
+            let statuses: Vec<bool> = texts.iter().filter(|(text, ..)| text.starts_with("StreamCuts · 10%")).map(|(.., whole)| *whole).collect();
+            assert_eq!(statuses, vec![true; count], "with {count} jobs: {texts:?}");
+        }
     }
 
     /// Runs `leaving` for a frame, as the window being asked to close (or not); what it asked the window to do.
