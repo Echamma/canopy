@@ -160,11 +160,10 @@ fn toolbar(app: &mut VideoChat, ui: &mut Ui, rect: Rect) {
                     }
                     let shown = if error.len() > 140 { format!("{}…", &error[..error.floor_char_boundary(140)]) } else { error.clone() };
                     ui.label(RichText::new(shown).font(font::ui(13.0)).color(color::DANGER)).on_hover_text(error);
-                } else if let Some(busy) = &app.busy {
-                    let detail = app.progress.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                    ui.label(RichText::new(if detail.is_empty() { busy.clone() } else { detail }).font(font::ui(13.0)).color(color::SELECT_INK));
+                } else if let Some(busy) = app.busy() {
+                    ui.label(RichText::new(busy).font(font::ui(13.0)).color(color::SELECT_INK));
                     ui.add(egui::Spinner::new().size(14.0));
-                } else if let Some(step) = app.open.as_ref().and_then(|o| app.planning.lock().unwrap_or_else(|p| p.into_inner()).get(&o.job).cloned()) {
+                } else if let Some(step) = app.open.as_ref().and_then(|o| lock(&app.planning).get(&o.job).map(|plan| plan.step.clone())) {
                     ui.label(RichText::new(step).font(font::ui(13.0)).color(color::SELECT_INK)).on_hover_text("You can open other projects meanwhile; the plan is saved into this one.");
                     ui.add(egui::Spinner::new().size(14.0));
                 }
@@ -342,7 +341,9 @@ fn download_row(app: &mut VideoChat, ui: &mut Ui, download: &Download) {
                 "done" => {
                     let opened = download.project_job_id.is_some() && download.project_job_id.as_deref() == app.open.as_ref().map(|o| o.job.as_str());
                     let label = if download.project_job_id.is_some() { "Open project" } else { "Open in Video Chat" };
-                    if ui.add_enabled(!opened, egui::Button::new(RichText::new(label).color(color::SELECT_INK))).clicked() {
+                    let open = ui.add_enabled(!opened && app.tasks.is_empty(), egui::Button::new(RichText::new(label).color(color::SELECT_INK)));
+                    let why = if opened { "It's open".to_owned() } else { app.busy().map(|busy| format!("Wait for this to finish first: {busy}")).unwrap_or_default() };
+                    if open.on_disabled_hover_text(why).clicked() {
                         match &download.project_job_id {
                             Some(job) => {
                                 let job = job.clone();
@@ -350,8 +351,9 @@ fn download_row(app: &mut VideoChat, ui: &mut Ui, download: &Download) {
                             }
                             None => {
                                 let path = format!("/api/twitch/downloads/{key}/project");
-                                app.spawn(move || Reply::Changed { done: "Made a project from the download".into(), result: engine::request("POST", &path, None, Some(Duration::from_secs(600))), open: true });
-                                app.busy = Some("Making a project from the download".into());
+                                let (task, _) = app.begin("Making a project from the download", true);
+                                let done = format!("Made a project from {}", download.name());
+                                app.spawn(move || Reply::Changed { done, result: engine::request("POST", &path, None, Some(Duration::from_secs(600))), open: true, work: Work::Task(task) });
                             }
                         }
                     }
@@ -389,18 +391,21 @@ fn projects(app: &mut VideoChat, ui: &mut Ui) {
         ui.label(muted("No projects yet. Import a video or download one.").font(font::ui(12.0)));
     }
     let query = app.project_search.trim().to_lowercase();
-    let planning = app.planning.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let planning = lock(&app.planning).clone();
     let open_job = app.open.as_ref().map(|o| o.job.clone());
     for project in app.projects.clone() {
         if !query.is_empty() && !project.name.to_lowercase().contains(&query) {
             continue;
         }
-        let detail = planning.get(&project.job_id).cloned().unwrap_or_else(|| project.detail());
+        let detail = planning.get(&project.job_id).map_or_else(|| project.detail(), |plan| plan.step.clone());
         let open = open_job.as_deref() == Some(project.job_id.as_str());
         let row = (Row { title: model::without_extension(&project.name), detail: &detail, mark: RowMark::Leaf(Accent::Moss), highlighted: open }).show(ui);
         let row = row.on_hover_text(&project.name);
-        if row.clicked() && !open && app.busy.is_none() {
-            app.open_project(&project.job_id);
+        if row.clicked() && !open {
+            match app.busy() {
+                None => app.open_project(&project.job_id),
+                Some(busy) => app.toasts.push(format!("Another project can be opened when this is done: {busy}")),
+            }
         }
         row.context_menu(|ui| {
             if ui.button("Rename…").clicked() {
@@ -1057,8 +1062,8 @@ fn producer(app: &mut VideoChat, ui: &mut Ui) {
     if let Some(text) = suggestion {
         app.prompt = text;
     }
-    let busy = app.busy.is_some();
-    let planning = app.planning.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&open.job);
+    let busy = !app.tasks.is_empty();
+    let planning = lock(&app.planning).contains_key(&open.job);
     let has_plan = open.plan.is_some();
     let has_direction = !app.prompt.trim().is_empty() || open.messages.iter().any(|m| m.role == "user");
     ui.add_space(6.0);
@@ -1161,7 +1166,7 @@ fn clips(app: &mut VideoChat, ui: &mut Ui, host: &mut dyn Host) {
         }
         ui.add_space(6.0);
         let missing: Vec<usize> = plan.shorts.iter().enumerate().filter(|(_, s)| s.lines().is_empty()).map(|(i, _)| i).collect();
-        let busy = app.busy.is_some();
+        let busy = !app.tasks.is_empty();
         ui.vertical(|ui| {
             if settings.include_shorts && !plan.shorts.is_empty() {
                 ui.add_enabled_ui(!busy && !missing.is_empty(), |ui| {
@@ -1211,7 +1216,7 @@ fn clips(app: &mut VideoChat, ui: &mut Ui, host: &mut dyn Host) {
             ui.add_space(8.0);
             section_label(ui, "Rendered");
             for (video, kind) in rendered.shorts.iter().map(|v| (v, "Short")).chain(rendered.longer_videos.iter().map(|v| (v, "Chapter"))) {
-                rendered_row(app, ui, video, kind, host);
+                rendered_row(app, ui, video, kind);
             }
         }
         if selected.is_some() {
@@ -1274,7 +1279,7 @@ fn clips(app: &mut VideoChat, ui: &mut Ui, host: &mut dyn Host) {
     }
 }
 
-fn rendered_row(app: &mut VideoChat, ui: &mut Ui, video: &model::Rendered, kind: &str, host: &mut dyn Host) {
+fn rendered_row(app: &mut VideoChat, ui: &mut Ui, video: &model::Rendered, kind: &str) {
     let path = app.folder.as_deref().and_then(|f| engine::rendered_path(f, &video.download_url));
     egui::Frame::new().fill(color::VEIL).corner_radius(8).inner_margin(8.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1300,10 +1305,8 @@ fn rendered_row(app: &mut VideoChat, ui: &mut Ui, video: &model::Rendered, kind:
             if let Some(space) = &app.place.space {
                 if ui.small_button("Add to Files").on_hover_text("Copy it into this space's Files, to send on to StreamCuts or Folio").clicked() {
                     let files = canopy_ui::canopy_core::spaces::SpacePaths::new(&space.dir).files();
-                    match canopy_ui::canopy_core::files::copy_into(&files, &path) {
-                        Ok(name) => host.exported(files.join(name)),
-                        Err(error) => host.toast(format!("Couldn't copy it: {error}")),
-                    }
+                    let ctx = ui.ctx().clone();
+                    app.copies.start(&ctx, vec![path.clone()], &files, |_| String::new());
                 }
             }
         });
@@ -1363,7 +1366,7 @@ fn inspector(app: &mut VideoChat, ui: &mut Ui, action: &mut Option<(ClipKind, us
             ui.horizontal(|ui| {
                 section_label(ui, "Captions");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add_enabled(app.busy.is_none(), egui::Button::new(if clip.lines().is_empty() { "Make captions" } else { "Remake" }).small()).clicked() {
+                    if ui.add_enabled(app.tasks.is_empty(), egui::Button::new(if clip.lines().is_empty() { "Make captions" } else { "Remake" }).small()).clicked() {
                         *action = Some((ClipKind::Short, selected.index, "captions"));
                     }
                 });

@@ -448,6 +448,17 @@ pub struct Progress {
     pub chunk_count: u32,
 }
 
+impl Progress {
+    pub fn active(&self) -> bool {
+        matches!(self.state.as_str(), "running" | "queued")
+    }
+
+    /// How much has been transcribed, 0 to 1.
+    pub fn fraction(&self) -> Option<f32> {
+        (self.chunk_count > 0).then(|| self.chunks_done as f32 / self.chunk_count as f32)
+    }
+}
+
 impl Summary {
     /// "10:32:49 · transcribed · 12 Shorts"
     pub fn detail(&self) -> String {
@@ -547,6 +558,11 @@ impl Download {
 
     pub fn unfinished(&self) -> bool {
         self.status != "done"
+    }
+
+    /// Waiting for its time or its turn.
+    pub fn waiting(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "scheduled")
     }
 
     pub fn quality_label(&self) -> &str {

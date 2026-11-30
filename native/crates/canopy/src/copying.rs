@@ -31,8 +31,9 @@ struct Copying {
 /// How copying some files went.
 #[derive(Debug, PartialEq)]
 pub struct Copied {
-    /// The folder they went into.
+    /// The folder they went into, and the names they got there.
     pub dir: PathBuf,
+    pub names: Vec<String>,
     /// What to say about the ones that got there.
     pub said: Option<String>,
     /// Which couldn't be copied, and why.
@@ -98,6 +99,7 @@ impl Copies {
                 },
                 problem: (!problems.is_empty()).then(|| problems.join("\n")),
                 started: copying.started,
+                names,
             });
             false
         });
@@ -166,6 +168,7 @@ mod tests {
                 said: Some("Added a.txt and b.txt".into()),
                 problem: Some("from couldn't be copied: Only files can be added.".into()),
                 started: jobs[0].started.unwrap(),
+                names: vec!["a.txt".into(), "b.txt".into()],
             }]
         );
         assert!(copies.jobs().is_empty());
@@ -187,7 +190,8 @@ mod tests {
         assert!(copies.finished().is_empty());
         let job = copies.jobs().remove(0);
         copies.stop(&job.id);
-        assert_eq!(wait(&mut copies), [Copied { dir: files.clone(), said: Some("Stopped copying".into()), problem: None, started: job.started.unwrap() }]);
+        let stopped = Copied { dir: files.clone(), names: Vec::new(), said: Some("Stopped copying".into()), problem: None, started: job.started.unwrap() };
+        assert_eq!(wait(&mut copies), [stopped]);
         // Stopped before it began, there isn't even a folder.
         assert_eq!(std::fs::read_dir(&files).map_or(0, |found| found.count()), 0, "nothing half done");
         std::fs::remove_dir_all(dir).unwrap();

@@ -5,14 +5,14 @@ use canopy::copying::Copies;
 use canopy_core::files::{FileEntry, list_files};
 use canopy_core::spaces::{Space, SpacePaths, Spaces};
 use canopy_ui::{
-    Accent, AppDescriptor, CanopyApp, Document, DraggedFiles, Ended, Host, Icon, JobsChoice, LONG_WORK, Leaving, Mood, Notifier, Problems, Row, RowMark, SharedFile,
+    Accent, AppDescriptor, CanopyApp, Document, DraggedFiles, Ended, Host, Icon, Job, JobsChoice, LONG_WORK, Leaving, Mood, Notifier, Problems, Row, RowMark, SharedFile,
     ShownJob, SpaceInfo, color, font, format_size, icon_button, jobs_button, leaf, leaf_with_initial, paint_ground, pill, primary_button, quiet_button,
     section_label, show_window,
 };
 use crate::layout::{self, Layout, Prefs};
 use crate::quick::{self, Entry, Mark, Outcome};
 use egui::{Align2, CursorIcon, DragAndDrop, Key, Modifiers, Rect, Sense, Ui, UiBuilder, UserAttentionType, ViewportCommand, pos2, vec2};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -215,11 +215,6 @@ impl Open {
         }
     }
 
-    /// Whether any of its apps has work going on.
-    fn working(&self) -> bool {
-        self.apps.values().any(|app| !app.jobs().is_empty())
-    }
-
     /// Writes the layout to the space's folder when it has changed.
     fn remember(&mut self, slots: &[Slot]) {
         let layout = self.layout(slots);
@@ -362,15 +357,20 @@ impl Shell {
         for space in &mut self.away {
             tick(space, true);
         }
-        // A space that was left closes once there's nothing going on in it.
+        // In a space that was left, an app closes once it has nothing going on. Work that outlives Canopy is the same
+        // in every space (Video Chat's engine does it), so one open copy of the app is enough to see it.
+        let mut open: HashSet<usize> = self.open.iter().flat_map(|open| open.apps.keys().copied()).collect();
         self.away.retain_mut(|space| {
-            let working = space.working();
-            if !working {
-                for (&index, app) in &mut space.apps {
+            space.apps.retain(|&index, app| {
+                let jobs = app.jobs();
+                let keep = jobs.iter().any(|job| !job.outlives) || (!jobs.is_empty() && !open.contains(&index));
+                if !keep {
                     self.out.save(app.as_mut(), self.slots[index].name);
                 }
-            }
-            working
+                keep
+            });
+            open.extend(space.apps.keys());
+            !space.apps.is_empty()
         });
         for copied in self.copies.finished() {
             if let Some(text) = copied.said {
@@ -388,9 +388,12 @@ impl Shell {
     /// All the work going on, with whose it is, always in the same order.
     fn jobs(&self) -> (Vec<Owner>, Vec<ShownJob>) {
         let mut jobs = (Vec::new(), Vec::new());
-        let mut add = |owner, app: &'static str, accent, space: Option<&str>, job| {
-            jobs.0.push(owner);
-            jobs.1.push(ShownJob { app, accent, space: space.map(str::to_owned), job });
+        let mut add = |owner, app: &'static str, accent, space: Option<&str>, job: Job| {
+            // Two open copies of an app see the same work when it outlives them.
+            if !job.outlives || !jobs.1.iter().any(|shown: &ShownJob| shown.app == app && shown.job.id == job.id) {
+                jobs.0.push(owner);
+                jobs.1.push(ShownJob { app, accent, space: space.map(str::to_owned), job });
+            }
         };
         for (index, slot) in self.slots.iter().enumerate() {
             for job in self.open.as_ref().and_then(|open| open.apps.get(&index)).map(|app| app.jobs()).unwrap_or_default() {
@@ -1666,6 +1669,8 @@ mod tests {
         dropped: bool,
         exports: bool,
         fails: bool,
+        /// Its work is something else's, which carries on without it.
+        outlives: bool,
     }
 
     struct Busy(std::rc::Rc<std::cell::RefCell<Diary>>);
@@ -1693,8 +1698,10 @@ mod tests {
                 host.error("No room on the disk".into());
             }
         }
-        fn jobs(&self) -> Vec<canopy_ui::Job> {
-            if self.0.borrow().working { vec![canopy_ui::Job::new("export", "Exporting clip", Instant::now())] } else { Vec::new() }
+        fn jobs(&self) -> Vec<Job> {
+            let diary = self.0.borrow();
+            let job = Job { outlives: diary.outlives, ..Job::new("export", "Exporting clip", Instant::now()) };
+            if diary.working { vec![job] } else { Vec::new() }
         }
         fn stop_job(&mut self, id: &str) {
             assert_eq!(id, "export");
@@ -1788,6 +1795,37 @@ mod tests {
         diary.borrow_mut().working = false;
         shell.tick();
         assert!(shell.away.is_empty() && diary.borrow().dropped && diary.borrow().saves == saves + 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn work_that_outlives_the_app_is_listed_once_and_needs_only_one_copy_of_it() {
+        let root = std::env::temp_dir().join(format!("canopy-shell-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (mut shell, left) = busy_shell();
+        left.borrow_mut().outlives = true;
+        shell.spaces = Spaces::new(root.join("spaces.json"), &root);
+        let (one, two) = (shell.spaces.create("One", "leaf", None).unwrap(), shell.spaces.create("Two", "leaf", None).unwrap());
+        shell.open.as_mut().unwrap().space = one;
+        // Left alone, it stays to say when its work is done.
+        shell.open_space(&two.id);
+        shell.tick();
+        assert_eq!((shell.away.len(), shell.jobs().1.len()), (1, 1));
+        // Opened in this space too, that one is enough, and the work is on the list once meanwhile.
+        let here = std::rc::Rc::new(std::cell::RefCell::new(Diary { working: true, outlives: true, ..Diary::default() }));
+        shell.open.as_mut().unwrap().apps.insert(1, Box::new(Busy(here.clone())));
+        assert_eq!(shell.jobs().0, [Owner::Here(1)]);
+        shell.tick();
+        assert!(shell.away.is_empty() && left.borrow().dropped && left.borrow().saves >= 1 && !here.borrow().dropped);
+
+        // Work of its own keeps it open all the same.
+        let (mut shell, left) = busy_shell();
+        shell.spaces = Spaces::new(root.join("spaces.json"), &root);
+        shell.open_space(&two.id);
+        shell.open.as_mut().unwrap().apps.insert(1, Box::new(Busy(here)));
+        shell.tick();
+        assert!(shell.away.len() == 1 && !left.borrow().dropped);
+        assert_eq!(shell.jobs().1.len(), 2);
         std::fs::remove_dir_all(root).unwrap();
     }
 
