@@ -1801,6 +1801,8 @@ mod tests {
                 .size,
             [96, 54]
         );
+        // It has the video open, and then the folder can't be deleted.
+        drop(stream);
         assert_eq!(
             read_board(&board_path(&app.place.projects_dir, &app.board.id))
                 .unwrap()
