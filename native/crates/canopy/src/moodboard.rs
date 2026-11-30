@@ -1,14 +1,16 @@
 //! A space-local, native moodboard. Positions are in an unbounded world plane.
+use canopy_core::files::{CopyWatch, copy_watched, unique_name, write_atomic};
 use canopy_ui::{
-    Accent, AppDescriptor, CanopyApp, Document, Host, Place, Receipt, SharedFile, color, font,
+    Accent, AppDescriptor, CanopyApp, Document, Host, Job, Place, Receipt, SharedFile, color, font,
 };
 use egui::{
     Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
     UiBuilder, Vec2, pos2, vec2,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{
     collections::HashMap,
     fs,
@@ -201,6 +203,10 @@ fn read_board(path: &Path) -> Result<Board, String> {
     }
     Ok(board)
 }
+fn write_board(dir: &Path, board: &Board) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(board).map_err(|e| e.to_string())?;
+    write_atomic(&board_path(dir, &board.id), &json).map_err(|e| e.0)
+}
 fn list_boards(dir: &Path) -> Vec<Board> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -230,12 +236,33 @@ fn documents(place: &Place) -> Vec<Document> {
         })
         .collect()
 }
-fn create(place: Place, _: &egui::Context) -> Box<dyn CanopyApp> {
-    Box::new(Moodboard::new(place))
+fn create(place: Place, ctx: &egui::Context) -> Box<dyn CanopyApp> {
+    Box::new(Moodboard::new(place, ctx))
+}
+
+/// A video on its way onto a board.
+struct Import {
+    /// The card it becomes.
+    card: u64,
+    /// The board it's for: another one can be open by the time it's done.
+    board: String,
+    name: String,
+    /// How many bytes there are to copy.
+    size: u64,
+    started: Instant,
+    watch: Arc<CopyWatch>,
+    result: Receiver<Result<Card, String>>,
+}
+
+impl Import {
+    fn id(&self) -> String {
+        format!("video-{}-{}", self.board, self.card)
+    }
 }
 
 struct Moodboard {
     place: Place,
+    ctx: egui::Context,
     board: Board,
     boards: Vec<Board>,
     selected: Option<u64>,
@@ -246,11 +273,12 @@ struct Moodboard {
     /// closed, so opening the panel doesn't shift the cards.
     origin: Pos2,
     textures: HashMap<String, Option<TextureHandle>>,
-    pending: Vec<(u64, Receiver<Result<Card, String>>)>,
+    imports: Vec<Import>,
     playing: Option<PlayingVideo>,
     dirty: bool,
     last_edit: f64,
-    error: Option<String>,
+    /// Saving didn't work last time, which has been said.
+    unsaved: bool,
     /// The cards as they were before the edit in progress, and the states Ctrl+Z and Ctrl+Y step through.
     before: Vec<Card>,
     undo: Vec<Vec<Card>>,
@@ -273,7 +301,7 @@ struct PlayingVideo {
 }
 
 impl Moodboard {
-    fn new(place: Place) -> Self {
+    fn new(place: Place, ctx: &egui::Context) -> Self {
         let boards = list_boards(&place.projects_dir);
         let board = boards
             .first()
@@ -289,6 +317,7 @@ impl Moodboard {
             edited: None,
             stale: false,
             place,
+            ctx: ctx.clone(),
             board,
             boards,
             selected: None,
@@ -296,11 +325,11 @@ impl Moodboard {
             zoom,
             canvas: Rect::NOTHING,
             textures: HashMap::new(),
-            pending: Vec::new(),
+            imports: Vec::new(),
             playing: None,
             dirty: false,
             last_edit: 0.0,
-            error: None,
+            unsaved: false,
         }
     }
     fn world(&self, screen: Pos2) -> Pos2 {
@@ -415,17 +444,9 @@ impl Moodboard {
         if !self.dirty {
             return Ok(());
         }
-        fs::create_dir_all(&self.place.projects_dir).map_err(|e| e.to_string())?;
         self.board.saved_at = now();
         self.board.view = Some([self.pan.x, self.pan.y, self.zoom]);
-        let target = board_path(&self.place.projects_dir, &self.board.id);
-        let temp = target.with_extension("json.tmp");
-        fs::write(
-            &temp,
-            serde_json::to_vec_pretty(&self.board).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        fs::rename(&temp, &target).map_err(|e| e.to_string())?;
+        write_board(&self.place.projects_dir, &self.board)?;
         self.boards = list_boards(&self.place.projects_dir);
         self.dirty = false;
         Ok(())
@@ -460,7 +481,7 @@ impl Moodboard {
             .cards
             .iter()
             .map(|c| c.id)
-            .chain(self.pending.iter().map(|(id, _)| *id))
+            .chain(self.imports.iter().filter(|import| import.board == self.board.id).map(|import| import.card))
             .max()
             .unwrap_or(0)
             + 1
@@ -488,7 +509,8 @@ impl Moodboard {
                 .unwrap_or("png")
                 .to_ascii_lowercase();
             let id = self.next_id();
-            let name = format!("{id}.{ext}");
+            // A deleted card's picture stays where it is, since undoing brings the card back.
+            let name = unique_name(&asset_dir, &format!("{id}.{ext}"));
             let target = asset_dir.join(&name);
             if fs::copy(&file.path, &target).is_err() {
                 receipt.skipped.push(file.name);
@@ -535,8 +557,9 @@ impl Moodboard {
                 .and_then(|x| x.to_str())
                 .unwrap_or("mp4")
                 .to_ascii_lowercase();
-            let relative = format!("assets/{}/{}.{}", self.board.id, id, ext);
-            let thumb_relative = format!("assets/{}/{}-poster.png", self.board.id, id);
+            let stored = unique_name(&asset_dir, &format!("{id}.{ext}"));
+            let relative = format!("assets/{}/{stored}", self.board.id);
+            let thumb_relative = format!("assets/{}/{}-poster.png", self.board.id, stored.trim_end_matches(&format!(".{ext}")));
             let target = self.place.projects_dir.join(&relative);
             let thumb_target = self.place.projects_dir.join(&thumb_relative);
             let source = file.path;
@@ -545,14 +568,25 @@ impl Moodboard {
                 at.x + receipt.accepted as f32 * 28.0,
                 at.y + receipt.accepted as f32 * 28.0,
             );
-            let (sender, receiver) = mpsc::channel();
+            let watch = Arc::new(CopyWatch::default());
+            let (sender, result) = mpsc::channel();
+            self.imports.push(Import {
+                card: id,
+                board: self.board.id.clone(),
+                name: name.clone(),
+                size: fs::metadata(&source).map_or(0, |meta| meta.len()),
+                started: Instant::now(),
+                watch: watch.clone(),
+                result,
+            });
+            let ctx = self.ctx.clone();
             std::thread::spawn(move || {
                 let result = (|| -> Result<Card, String> {
                     let media = ffmpeg::probe(&source)?;
                     if media.kind != MediaKind::Video || media.width == 0 || media.height == 0 {
                         return Err(format!("{name} has no readable video picture"));
                     }
-                    fs::copy(&source, &target).map_err(|e| format!("Couldn't copy {name}: {e}"))?;
+                    copy_watched(&source, &target, &watch).map_err(|e| format!("Couldn't copy {name}: {e}"))?;
                     let decode_w = media.width.min(640).max(2);
                     let decode_h = ((media.height as f64 * decode_w as f64 / media.width as f64)
                         .round() as u32)
@@ -567,6 +601,11 @@ impl Moodboard {
                             )
                         })
                         .and_then(|image| image.save(&thumb_target).ok().map(|_| thumb_relative));
+                    if watch.stopped() {
+                        let _ = fs::remove_file(&target);
+                        let _ = fs::remove_file(&thumb_target);
+                        return Err("Stopped.".into());
+                    }
                     let w = 300.0;
                     let h = IMAGE_HEADER
                         + (w * media.height as f32 / media.width as f32).clamp(100.0, 450.0);
@@ -587,66 +626,62 @@ impl Moodboard {
                     })
                 })();
                 let _ = sender.send(result);
+                ctx.request_repaint();
             });
-            self.pending.push((id, receiver));
             receipt.accepted += 1;
         }
         if receipt.accepted > 0 {
-            receipt.note = Some(format!("Importing {} video(s)…", receipt.accepted));
+            // A new board has to be in a file for the video to find it, if another one is open by then.
+            self.dirty = true;
+            self.last_edit = 0.0;
+            receipt.note = Some(match receipt.accepted {
+                1 => format!("Adding {}", self.imports[self.imports.len() - 1].name),
+                n => format!("Adding {n} videos"),
+            });
         }
         receipt
     }
-    fn finish_imports(&mut self) -> Result<(), String> {
-        let mut first_error = None;
-        for (_, receiver) in std::mem::take(&mut self.pending) {
-            match receiver.recv() {
-                Ok(Ok(card)) => {
-                    self.record();
-                    self.board.cards.push(card);
-                    self.dirty = true;
-                    self.last_edit = 0.0;
-                }
-                Ok(Err(error)) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error.to_string());
-                    }
-                }
+    /// Puts the videos that are ready on the boards they're for.
+    fn take_imports(&mut self, host: &mut dyn Host) {
+        let mut ready = Vec::new();
+        self.imports.retain_mut(|import| {
+            let result = match import.result.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => Err(format!("Adding {} stopped unexpectedly.", import.name)),
+            };
+            ready.push((import.name.clone(), import.board.clone(), import.watch.stopped(), result));
+            false
+        });
+        for (name, board, stopped, result) in ready {
+            match result.and_then(|card| self.place_card(&board, card)) {
+                Ok(Some(board)) => host.done(format!("Added {name} to {board}")),
+                // The board was deleted in the meantime.
+                Ok(None) => {}
+                Err(_) if stopped => host.toast(format!("Stopped adding {name}")),
+                Err(error) => host.error(error),
             }
         }
-        first_error.map_or(Ok(()), Err)
     }
-    fn poll_imports(&mut self, ui: &Ui, host: &mut dyn Host) {
-        let mut waiting = Vec::new();
-        for (id, receiver) in std::mem::take(&mut self.pending) {
-            match receiver.try_recv() {
-                Ok(Ok(card)) => {
-                    host.toast(format!(
-                        "Added {} to Moodie",
-                        match &card.kind {
-                            CardKind::Video { name, .. } => name.as_str(),
-                            _ => "video",
-                        }
-                    ));
-                    self.board.cards.push(card);
-                    self.mark(ui);
-                }
-                Ok(Err(error)) => host.toast(error),
-                Err(TryRecvError::Empty) => waiting.push((id, receiver)),
-                Err(TryRecvError::Disconnected) => {
-                    host.toast("Video import stopped unexpectedly".into())
-                }
-            }
+    /// Puts a card on a board, whichever one is open, and returns that board's name; None when there's no such board
+    /// any more.
+    fn place_card(&mut self, id: &str, card: Card) -> Result<Option<String>, String> {
+        if id == self.board.id {
+            self.board.cards.push(card);
+            self.record();
+            self.dirty = true;
+            self.last_edit = 0.0;
+            return Ok(Some(self.board.name.clone()));
         }
-        self.pending = waiting;
-        if !self.pending.is_empty() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(200));
+        let path = board_path(&self.place.projects_dir, id);
+        if !path.is_file() {
+            return Ok(None);
         }
+        let mut board = read_board(&path)?;
+        board.cards.push(card);
+        write_board(&self.place.projects_dir, &board)?;
+        self.boards = list_boards(&self.place.projects_dir);
+        Ok(Some(board.name))
     }
     fn toggle_video(&mut self, id: u64) {
         let Some(card) = self.board.cards.iter().find(|c| c.id == id) else {
@@ -765,10 +800,13 @@ impl Moodboard {
     fn delete_board(&mut self, host: &mut dyn Host) {
         let file = board_path(&self.place.projects_dir, &self.board.id);
         if file.is_file() {
-            if let Err(error) = canopy_ui::canopy_core::files::recycle(&file) {
-                host.toast(error.0);
+            if let Err(error) = canopy_core::files::recycle(&file) {
+                host.error(error.0);
                 return;
             }
+        }
+        for import in self.imports.iter().filter(|import| import.board == self.board.id) {
+            import.watch.stop();
         }
         host.toast(format!("Moved {} to the Recycle Bin", self.board.name));
         self.boards = list_boards(&self.place.projects_dir);
@@ -802,7 +840,6 @@ impl Moodboard {
 
 impl CanopyApp for Moodboard {
     fn ui(&mut self, ui: &mut Ui, host: &mut dyn Host) {
-        self.poll_imports(ui, host);
         self.advance_video(ui);
         let whole = ui.max_rect();
         let toolbar = Rect::from_min_size(whole.min, vec2(whole.width(), 76.0));
@@ -838,7 +875,7 @@ impl CanopyApp for Moodboard {
                         });
                     if let Some(id) = switch {
                         if let Err(e) = self.switch(&id) {
-                            self.error = Some(e);
+                            host.error(format!("Couldn't open that board: {e}"));
                         }
                     }
                     if ui
@@ -864,7 +901,7 @@ impl CanopyApp for Moodboard {
                                 self.dirty = true;
                                 self.last_edit = 0.0;
                             }
-                            Err(e) => self.error = Some(e),
+                            Err(e) => host.error(format!("Couldn't save {}, so it's still open: {e}", self.board.name)),
                         }
                     }
                     if ui.button("Delete board").on_hover_text("Moves this board to the Recycle Bin; its pictures and videos stay in the space").clicked() {
@@ -1298,7 +1335,7 @@ impl CanopyApp for Moodboard {
                             if let Err(error) =
                                 open_with_default_player(&self.place.projects_dir.join(file))
                             {
-                                host.toast(error);
+                                host.error(error);
                             }
                         }
                     }
@@ -1342,17 +1379,38 @@ impl CanopyApp for Moodboard {
             });
         }
         self.settle();
-        let time = ui.input(|i| i.time);
-        if self.dirty && (self.last_edit == 0.0 || time - self.last_edit > 0.8) {
-            if let Err(e) = self.save_board() {
-                self.error = Some(e);
-            }
-        }
-        if let Some(error) = self.error.take() {
-            host.toast(format!("Moodie couldn't save: {error}"));
-        }
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(400));
+    }
+    fn tick(&mut self, ctx: &egui::Context, host: &mut dyn Host) {
+        self.take_imports(host);
+        let since = ctx.input(|i| i.time) - self.last_edit;
+        if self.dirty && (self.last_edit == 0.0 || since > 0.8) {
+            match self.save_board() {
+                Ok(()) => self.unsaved = false,
+                Err(error) => {
+                    if !std::mem::replace(&mut self.unsaved, true) {
+                        host.error(format!("{} couldn't be saved: {error}", self.board.name));
+                    }
+                }
+            }
+        } else if self.dirty {
+            ctx.request_repaint_after(Duration::from_secs_f64((0.85 - since).clamp(0.0, 1.0)));
+        }
+    }
+    fn jobs(&self) -> Vec<Job> {
+        self.imports
+            .iter()
+            .map(|import| Job {
+                progress: (import.size > 0).then(|| (import.watch.copied() as f64 / import.size as f64).min(1.0) as f32),
+                ..Job::new(import.id(), format!("Adding {}", import.name), import.started)
+            })
+            .collect()
+    }
+    fn stop_job(&mut self, id: &str) {
+        if let Some(import) = self.imports.iter().find(|import| import.id() == id) {
+            import.watch.stop();
+        }
     }
     fn receive(&mut self, files: Vec<SharedFile>, host: &mut dyn Host) -> Receipt {
         self.receive_at(files, self.canvas.center(), host)
@@ -1390,13 +1448,12 @@ impl CanopyApp for Moodboard {
     }
     fn open_document(&mut self, id: &str, host: &mut dyn Host) {
         if let Err(e) = self.switch(id) {
-            host.toast(format!("Couldn't open Moodie board: {e}"));
+            host.error(format!("Couldn't open that board: {e}"));
         }
     }
+    /// Saves the open board. Videos still being added go on it when they're ready, whether it's still open or not.
     fn save(&mut self) -> Result<(), String> {
-        let imported = self.finish_imports();
-        let saved = self.save_board();
-        imported.and(saved)
+        self.save_board()
     }
     fn title(&self) -> String {
         self.board.name.clone()
@@ -1406,6 +1463,138 @@ impl CanopyApp for Moodboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Said;
+
+    fn scratch(name: &str) -> (PathBuf, Place) {
+        let dir = std::env::temp_dir().join(format!("canopy-moodie-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let place = Place { space: None, projects_dir: dir.join("boards"), data_dir: dir.join("data"), exports_dir: dir.join("exports") };
+        (dir, place)
+    }
+
+    /// A moment of red, small enough to be added in an instant.
+    fn video(path: &Path) {
+        let made = ffmpeg::command(&ffmpeg::ffmpeg())
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=96x54:r=5:d=0.4", "-an", "-c:v", "mpeg4"])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
+    /// Ticks, as Canopy does, until nothing is being added.
+    fn finish(app: &mut Moodboard) -> Said {
+        let mut said = Said::default();
+        let until = Instant::now() + Duration::from_secs(20);
+        while !app.jobs().is_empty() && Instant::now() < until {
+            app.tick(&egui::Context::default(), &mut said);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.jobs().is_empty(), "still adding");
+        said
+    }
+
+    #[test]
+    fn a_video_goes_on_the_board_it_was_added_to_even_when_another_is_open_by_then() {
+        let (dir, place) = scratch("boards");
+        let source = dir.join("walk.mp4");
+        video(&source);
+        let mut app = Moodboard::new(place.clone(), &egui::Context::default());
+        let first = app.board.id.clone();
+        assert_eq!(app.add_videos(vec![SharedFile::new(&source)], pos2(50.0, -30.0)).note.as_deref(), Some("Adding walk.mp4"));
+        let jobs = app.jobs();
+        assert_eq!((jobs.len(), jobs[0].title.as_str(), jobs[0].stops), (1, "Adding walk.mp4", true));
+        // Saving and moving on to a new board doesn't wait for it.
+        app.save().unwrap();
+        assert!(app.board.cards.is_empty() && board_path(&place.projects_dir, &first).is_file());
+        app.board = Board::new("Other".into());
+        app.fresh_history();
+        app.dirty = true;
+        let said = finish(&mut app);
+        assert_eq!((said.done, said.errors.len()), (vec!["Added walk.mp4 to Untitled board".to_owned()], 0));
+        assert!(app.board.cards.is_empty(), "not on the one that's open");
+        app.switch(&first).unwrap();
+        assert_eq!((app.board.cards.len(), app.board.cards[0].x), (1, 50.0));
+
+        // On a board that's gone, it isn't anywhere.
+        app.add_videos(vec![SharedFile::new(&source)], Pos2::ZERO);
+        app.save().unwrap();
+        fs::remove_file(board_path(&place.projects_dir, &first)).unwrap();
+        app.board = Board::new("Third".into());
+        let said = finish(&mut app);
+        assert!(said.done.is_empty() && said.errors.is_empty() && app.board.cards.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_video_that_is_stopped_or_cannot_be_read_leaves_nothing() {
+        let (dir, place) = scratch("stopped");
+        let source = dir.join("walk.mp4");
+        video(&source);
+        let mut app = Moodboard::new(place.clone(), &egui::Context::default());
+        app.add_videos(vec![SharedFile::new(&source)], Pos2::ZERO);
+        app.stop_job("another one");
+        assert!(!app.imports[0].watch.stopped());
+        app.stop_job(&app.jobs()[0].id);
+        let said = finish(&mut app);
+        assert_eq!((said.toasts, said.errors.len()), (vec!["Stopped adding walk.mp4".to_owned()], 0));
+        let assets = place.projects_dir.join("assets").join(&app.board.id);
+        assert_eq!(fs::read_dir(&assets).unwrap().count(), 0);
+
+        let broken = dir.join("broken.mp4");
+        fs::write(&broken, "not a video").unwrap();
+        app.add_videos(vec![SharedFile::new(&broken)], Pos2::ZERO);
+        let said = finish(&mut app);
+        assert!(said.errors.len() == 1 && said.errors[0].contains("broken.mp4"), "{:?}", said.errors);
+        assert!(app.board.cards.is_empty() && fs::read_dir(&assets).unwrap().count() == 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deleting_a_video_and_adding_another_keeps_both_files_for_undo() {
+        let (dir, place) = scratch("undo-files");
+        let source = dir.join("walk.mp4");
+        video(&source);
+        let mut app = Moodboard::new(place.clone(), &egui::Context::default());
+        let file = |app: &Moodboard| match &app.board.cards[0].kind {
+            CardKind::Video { file, thumb, .. } => (file.clone(), thumb.clone().unwrap()),
+            _ => panic!("a video"),
+        };
+        app.add_videos(vec![SharedFile::new(&source)], Pos2::ZERO);
+        finish(&mut app);
+        let first = file(&app);
+        app.selected = Some(app.board.cards[0].id);
+        app.remove_selected();
+        app.record();
+        app.add_videos(vec![SharedFile::new(&source)], Pos2::ZERO);
+        let said = finish(&mut app);
+        assert!(said.errors.is_empty(), "{:?}", said.errors);
+        let second = file(&app);
+        assert!(first.0 != second.0 && first.1 != second.1, "{first:?} {second:?}");
+        assert!([&first.0, &first.1, &second.0, &second.1].iter().all(|f| place.projects_dir.join(f).is_file()));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_board_that_cannot_be_saved_says_so_once() {
+        let (dir, mut place) = scratch("unsaved");
+        // A file where the folder should be.
+        fs::write(dir.join("boards"), "").unwrap();
+        place.projects_dir = dir.join("boards");
+        let mut app = Moodboard::new(place.clone(), &egui::Context::default());
+        app.dirty = true;
+        let mut said = Said::default();
+        for _ in 0..3 {
+            app.tick(&egui::Context::default(), &mut said);
+        }
+        assert_eq!(said.errors.len(), 1);
+        fs::remove_file(dir.join("boards")).unwrap();
+        app.tick(&egui::Context::default(), &mut said);
+        assert!(!app.dirty && !app.unsaved && said.errors.len() == 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn mouse_resize_keeps_photo_proportions_at_any_zoom() {
         let original = (280.0, IMAGE_HEADER + 140.0);
@@ -1422,7 +1611,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("canopy-moodie-undo-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let place = Place { space: None, projects_dir: dir.join("boards"), data_dir: dir.join("data"), exports_dir: dir.join("exports") };
-        let mut app = Moodboard::new(place.clone());
+        let mut app = Moodboard::new(place.clone(), &egui::Context::default());
         let note = |id| Card { id, x: 0.0, y: 0.0, w: 240.0, h: 190.0, kind: CardKind::Note { text: String::new() } };
         // Adding a card is a step of its own, even right after another edit; a nudge made in a few moves is one step.
         app.board.cards.push(note(1));
@@ -1455,7 +1644,7 @@ mod tests {
         app.zoom = 1.5;
         app.dirty = true;
         app.save_board().unwrap();
-        let again = Moodboard::new(place);
+        let again = Moodboard::new(place, &egui::Context::default());
         assert_eq!((again.pan, again.zoom), (vec2(120.0, -40.0), 1.5));
         let _ = fs::remove_dir_all(dir);
     }
@@ -1500,7 +1689,7 @@ mod tests {
             data_dir: dir.join("data"),
             exports_dir: dir.join("exports"),
         };
-        let mut app = Moodboard::new(place);
+        let mut app = Moodboard::new(place, &egui::Context::default());
         app.board.name = "First".into();
         app.dirty = true;
         app.save_board().unwrap();
@@ -1532,7 +1721,7 @@ mod tests {
             data_dir: dir.join("data"),
             exports_dir: dir.join("exports"),
         };
-        let mut app = Moodboard::new(place);
+        let mut app = Moodboard::new(place, &egui::Context::default());
         let receipt = app.add_images(vec![SharedFile::new(&source)], pos2(-100.0, 250.0));
         assert_eq!(receipt.accepted, 1);
         let CardKind::Image { file, .. } = &app.board.cards[0].kind else {
@@ -1562,33 +1751,18 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let source = dir.join("sample.mp4");
-        let status = ffmpeg::command(&ffmpeg::ffmpeg())
-            .args([
-                "-y",
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=red:s=96x54:r=5:d=0.4",
-                "-an",
-                "-c:v",
-                "mpeg4",
-            ])
-            .arg(&source)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        video(&source);
         let place = Place {
             space: None,
             projects_dir: dir.join("boards"),
             data_dir: dir.join("data"),
             exports_dir: dir.join("exports"),
         };
-        let mut app = Moodboard::new(place);
+        let mut app = Moodboard::new(place, &egui::Context::default());
         assert!(accepts(&SharedFile::new(&source)));
         let receipt = app.add_videos(vec![SharedFile::new(&source)], pos2(50.0, -30.0));
         assert_eq!(receipt.accepted, 1);
+        finish(&mut app);
         app.save().unwrap();
         let card = &app.board.cards[0];
         assert_eq!((card.x, card.y), (50.0, -30.0));

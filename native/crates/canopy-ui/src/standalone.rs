@@ -52,6 +52,13 @@ impl Standalone {
         self.app.jobs().into_iter().map(|job| ShownJob { app: app.name, accent: app.accent, space: None, job }).collect()
     }
 
+    /// Stops everything that closing would end anyway.
+    fn stop_all(&mut self) {
+        for job in self.app.jobs().iter().filter(|job| !job.outlives) {
+            self.app.stop_job(&job.id);
+        }
+    }
+
     /// Says what has ended to someone who isn't looking.
     fn announce(&mut self, ctx: &egui::Context) {
         let ended = std::mem::take(&mut self.toasts.ended);
@@ -82,7 +89,12 @@ impl eframe::App for Standalone {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.app.tick(ctx, &mut self.toasts);
         self.announce(ctx);
-        self.leaving.logic(ctx, self.app.jobs().iter().any(|job| !job.outlives));
+        let jobs = self.app.jobs();
+        if !jobs.is_empty() {
+            // Work wakes the window when it ends, unless it ended badly, which shouldn't go unnoticed either.
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        self.leaving.logic(ctx, jobs.iter().any(|job| !job.outlives));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -124,9 +136,7 @@ impl eframe::App for Standalone {
         }
         self.toasts.problems.show(ui.ctx(), pos2(rect.right() - 14.0, rect.top() + 14.0));
         if self.leaving.show(ui.ctx(), self.name, &jobs) {
-            for shown in &jobs {
-                self.app.stop_job(&shown.job.id);
-            }
+            self.stop_all();
         }
 
         self.toasts.toasts.retain(|(_, at)| at.elapsed() < Duration::from_secs(5));
@@ -143,6 +153,13 @@ impl eframe::App for Standalone {
     }
 
     fn on_exit(&mut self) {
+        // Whatever is still going on can't be kept, but it gets a moment to clean up after itself.
+        self.stop_all();
+        let (ctx, until) = (egui::Context::default(), Instant::now() + Duration::from_secs(5));
+        while self.app.jobs().iter().any(|job| !job.outlives) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+            self.app.tick(&ctx, &mut self.toasts);
+        }
         if let Err(error) = self.app.save() {
             eprintln!("{} couldn't save on close: {error}", self.name);
         }

@@ -1568,8 +1568,12 @@ impl eframe::App for Shell {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tick();
         self.announce();
-        let lost = self.jobs().1.iter().any(|shown| !shown.job.outlives);
-        self.leaving.logic(ctx, lost);
+        let jobs = self.jobs().1;
+        if !jobs.is_empty() {
+            // Work wakes the window when it ends, unless it ended badly, which shouldn't go unnoticed either.
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        self.leaving.logic(ctx, jobs.iter().any(|shown| !shown.job.outlives));
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
