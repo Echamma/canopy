@@ -14,6 +14,14 @@ fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: u8) {
     }
 }
 
+/// Tells screen readers what a button says, and whether it's on when it can be.
+fn name_button(ui: &Ui, response: &Response, label: &str, on: bool) {
+    let enabled = ui.is_enabled();
+    response.widget_info(|| {
+        if on { egui::WidgetInfo::selected(egui::Role::Button, enabled, true, label) } else { egui::WidgetInfo::labeled(egui::Role::Button, enabled, label) }
+    });
+}
+
 /// A 30 px pill: veil fill, hairline edge, an optional leaf for an app or space, and a selected state.
 pub fn pill(ui: &mut Ui, text: &str, accent: Option<Accent>, selected: bool) -> Response {
     let font = if selected { font::bold(14.0) } else { font::ui(14.0) };
@@ -31,6 +39,7 @@ pub fn pill(ui: &mut Ui, text: &str, accent: Option<Accent>, selected: bool) -> 
     let ink = if selected || response.hovered() { color::INK } else { color::INK_SOFT };
     painter.text(egui::pos2(x, rect.center().y), Align2::LEFT_CENTER, text, font, ink);
     focus_ring(ui, &response, rect, 8);
+    name_button(ui, &response, text, selected);
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
@@ -47,6 +56,7 @@ pub fn icon_button(ui: &mut Ui, which: Icon, label: &str, pressed: bool) -> Resp
     let ink = if pressed { color::SELECT_INK } else if response.hovered() { color::INK } else { color::INK_SOFT };
     icon(painter, Rect::from_center_size(rect.center(), Vec2::splat(16.0)), which, ink);
     focus_ring(ui, &response, rect, 8);
+    name_button(ui, &response, label, pressed);
     let label = label.to_owned();
     response.on_hover_text(label).on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -64,6 +74,7 @@ pub fn primary_button(ui: &mut Ui, text: &str, mood: Mood) -> Response {
     ui.painter().rect_filled(rect, 10, fill);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font::bold(15.0), color::INK);
     focus_ring(ui, &response, rect, 10);
+    name_button(ui, &response, text, false);
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
@@ -83,6 +94,7 @@ pub fn quiet_button(ui: &mut Ui, text: &str, which: Option<Icon>) -> Response {
     }
     painter.text(egui::pos2(x, rect.center().y), Align2::LEFT_CENTER, text, font::ui(14.0), color::INK);
     focus_ring(ui, &response, rect, 8);
+    name_button(ui, &response, text, false);
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 

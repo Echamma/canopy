@@ -153,6 +153,7 @@ pub fn jobs_button(ui: &mut Ui, jobs: &[ShownJob], closing: bool) -> Option<Jobs
     egui::Popup::from_toggle_button_response(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .width(360.0)
+        .frame(solid(ui))
         .show(|ui| {
             ui.set_width(360.0);
             egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
@@ -181,6 +182,11 @@ pub fn jobs_button(ui: &mut Ui, jobs: &[ShownJob], closing: bool) -> Option<Jobs
         response.on_hover_text(said);
     }
     choice
+}
+
+/// What these are drawn on. It's solid, so nothing behind shows through the words.
+fn solid(ui: &Ui) -> egui::Frame {
+    egui::Frame::popup(ui.style()).fill(Mood::Tide.pane_solid().to_opaque()).inner_margin(12)
 }
 
 /// One job: its title, how it's going, and Stop. Whether Stop was clicked.
@@ -362,7 +368,8 @@ impl Leaving {
         }
         let now = Instant::now();
         let before = self.state;
-        let modal = egui::Modal::new(Id::NULL.with("canopy-leaving")).show(ctx, |ui| {
+        let frame = egui::Frame::window(&ctx.global_style()).fill(Mood::Tide.pane_solid().to_opaque()).inner_margin(20);
+        let modal = egui::Modal::new(Id::NULL.with("canopy-leaving")).frame(frame).show(ctx, |ui| {
             ui.set_width(440.0);
             if stopping {
                 ui.label(RichText::new("Stopping").font(font::display(22.0)));
